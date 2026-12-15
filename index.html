@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Stimmfest Web-Prototyp</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<style>
+:root { color-scheme: light dark; --bg:#fff; --fg:#1c1c1e; --dim:#6b6b70; --box:#f2f2f7; --line:#d1d1d6; --accent:#0a66d8 }
+@media (prefers-color-scheme: dark) { :root { --bg:#000; --fg:#f2f2f7; --dim:#a0a0a8; --box:#1c1c1e; --line:#3a3a3c; --accent:#4c9dff } }
+* { box-sizing:border-box }
+body { margin:0 auto; max-width:900px; background:var(--bg); color:var(--fg); font:16px/1.4 -apple-system,system-ui,sans-serif;
+  padding:calc(12px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom)) }
+h1 { font-size:20px; margin:0 0 8px } h2 { font-size:17px; margin:24px 0 6px } p { margin:6px 0; color:var(--dim) }
+button,select,.file { font:inherit; min-height:44px; padding:8px 14px; border:1px solid var(--line); border-radius:10px; background:var(--box); color:var(--fg) }
+button.main { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600 }
+button:disabled { opacity:.45 }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0 }
+.file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
+label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
+label.check { display:flex; gap:8px; align-items:center; min-height:44px }
+canvas { display:block; width:100%; height:300px; border:1px solid var(--line); border-radius:10px; touch-action:pan-y }
+#live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
+pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
+#error { color:#d70015; font-weight:600 }
+</style>
+</head>
+<body>
+<h1>Stimmfest Web-Prototyp</h1>
+<div id="error" role="alert"></div>
+<div class="row">
+  <button id="mic" class="main">Mikrofon einschalten</button>
+  <label class="file">Stück öffnen<input id="file" type="file"></label>
+</div>
+<div id="title"></div>
+<div class="row">
+  <button id="play" class="main">Start</button>
+  <button id="rewind">Zum Anfang</button>
+  <label>Eigene Stimme <select id="voice"></select></label>
+</div>
+<canvas id="roll"></canvas>
+<div id="live"></div>
+<div class="row">
+  <label class="range">Tempo <input id="tempo" type="range" min="50" max="125" value="100"><span id="tempoText">100 %</span></label>
+  <label class="range">Andere Stimmen <input id="others" type="range" min="0" max="100" value="35"></label>
+</div>
+<label class="check"><input id="ec" type="checkbox"> Echounterdrückung (ohne Kopfhörer)</label>
+
+<h2>Messungen</h2>
+<p>Beide ohne Kopfhörer, Lautstärke etwa auf Mitte, dabei nicht singen.</p>
+<div class="row">
+  <button id="latency">Verzögerung messen</button>
+  <button id="echo">Echo messen</button>
+</div>
+<p>Sperrtest: Wiedergabe starten, Gerät etwa 10 s sperren, wieder entsperren. Das Ergebnis steht im Protokoll.</p>
+<h2>Protokoll</h2>
+<div class="row"><button id="copy">Protokoll kopieren</button></div>
+<pre id="log"></pre>
+<script type="module" src="app.js"></script>
+</body>
+</html>

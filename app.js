@@ -1,0 +1,307 @@
+import { loadScore, demoScore } from './score.js';
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+const toMidi = f => 69 + 12 * Math.log2(f / 440);
+
+let score, own = 0, ctx, bus, wave, stream, source, capture, worker;
+let playing = null;            // { at: AudioContext-Zeit, from: Stelle im Stück, rate }
+let position = 0, next = [], timer, curve = [], lastFrame = null, rawTap = null, busy = false;
+const roundTrip = {};          // gemessene Gesamtverzögerung je Modus, Sekunden
+const listeners = new Set();
+
+// ---------- Protokoll ----------
+function log(message) {
+  $('log').textContent += `${new Date().toLocaleTimeString('de-DE')}  ${message}\n`;
+}
+function fail(error) {
+  const known = { NotAllowedError: 'Mikrofon nicht erlaubt. Bitte in den Website-Einstellungen freigeben.', NotFoundError: 'Kein Mikrofon gefunden.' };
+  $('error').textContent = known[error.name] ?? error.message;
+  log(`FEHLER ${error.name}: ${error.message}`);
+}
+const guarded = f => async (...args) => { $('error').textContent = ''; try { await f(...args); } catch (e) { fail(e); } };
+const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
+
+// ---------- Audio ----------
+async function ensureAudio() {
+  if (!ctx) {
+    if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
+    ctx = new AudioContext({ latencyHint: 'interactive' });
+    // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
+    const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
+    wave = ctx.createPeriodicWave(real, imag);
+    ctx.onstatechange = () => log(`Audio-Zustand: ${ctx.state}`);
+  }
+  if (ctx.state !== 'running') await ctx.resume();
+}
+
+async function startMic() {
+  if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
+  stopMic();
+  if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false } });
+  await ensureAudio();
+  if (!worker) {
+    await ctx.audioWorklet.addModule('capture-worklet.js');
+    worker = new Worker('pitch-worker.js');
+    worker.onmessage = ({ data }) => onFrame(data);
+    worker.onerror = e => fail(new Error(`Tonerkennung: ${e.message}`));
+  }
+  worker.postMessage({ sampleRate: ctx.sampleRate });
+  source = ctx.createMediaStreamSource(stream);
+  capture = new AudioWorkletNode(ctx, 'capture', { channelCount: 1, channelCountMode: 'explicit' });
+  capture.port.onmessage = ({ data }) => {
+    if (rawTap) rawTap.push({ samples: data.samples.slice(), endTime: data.endTime });
+    worker.postMessage(data, [data.samples.buffer]);
+  };
+  source.connect(capture).connect(ctx.destination);   // gibt nur Stille aus, hält den Knoten aber am Laufen
+  const track = stream.getAudioTracks()[0], s = track.getSettings();
+  track.onended = () => log('Mikrofon wurde vom System beendet');
+  track.onmute = () => log('Mikrofon vom System stumm geschaltet');
+  track.onunmute = () => log('Mikrofon wieder aktiv');
+  log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
+  log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
+  $('mic').textContent = 'Mikrofon ausschalten';
+}
+function stopMic() {
+  stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
+  source?.disconnect(); capture?.disconnect();
+  stream = source = capture = null; lastFrame = null;
+  $('mic').textContent = 'Mikrofon einschalten';
+}
+
+// ---------- Wiedergabe ----------
+const outputDelay = () => ctx?.outputLatency || ctx?.baseLatency || 0;
+const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
+const totalDelay = () => roundTrip[modeKey()] ?? outputDelay() + 0.03;
+const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
+
+async function play(from = position) {
+  await ensureAudio();
+  if (from >= score.duration - 0.05) from = 0;
+  bus = ctx.createGain(); bus.gain.value = 0.7; bus.connect(ctx.destination);
+  playing = { at: ctx.currentTime + 0.15, from, rate: $('tempo').value / 100 };
+  next = score.voices.map(v => v.notes.findIndex(n => n.end > from + 0.02));
+  curve = curve.filter(p => p.position < from);
+  schedule();
+  timer = setInterval(schedule, 250);
+  $('play').textContent = 'Pause';
+}
+function schedule() {
+  const horizon = positionAt(ctx.currentTime + 2);
+  score.voices.forEach((voice, v) => {
+    while (next[v] >= 0 && next[v] < voice.notes.length && voice.notes[next[v]].start < horizon) {
+      const n = voice.notes[next[v]++];
+      const at = playing.at + (Math.max(n.start, playing.from) - playing.from) / playing.rate;
+      const end = playing.at + (n.end - playing.from) / playing.rate;
+      const volume = v === own ? 0.22 : 0.22 * $('others').value / 100;
+      if (volume > 0) tone(n.midi, Math.max(at, ctx.currentTime), end, volume);
+    }
+  });
+  if (positionAt(ctx.currentTime - outputDelay()) > score.duration) { pause(); position = 0; }
+}
+function tone(midi, at, end, volume) {
+  if (end - at < 0.03) return;
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.setPeriodicWave(wave); o.frequency.value = 440 * 2 ** ((midi - 69) / 12);
+  g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(volume, at + 0.015);
+  g.gain.setValueAtTime(volume, Math.max(at + 0.015, end - 0.05)); g.gain.linearRampToValueAtTime(0, end);
+  o.connect(g).connect(bus); o.start(at); o.stop(end + 0.01);
+  o.onended = () => g.disconnect();
+}
+function pause() {
+  if (!playing) return;
+  position = Math.min(score.duration, Math.max(0, positionAt(ctx.currentTime - outputDelay())));
+  clearInterval(timer); playing = null;
+  const old = bus; old.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => old.disconnect(), 100);
+  $('play').textContent = 'Start';
+  const rated = curve.filter(p => p.cents != null);
+  if (rated.length > 25 && !busy) {
+    const good = rated.filter(p => Math.abs(p.cents) <= 60).length;
+    log(`Mitsingen (${modeKey()} Echounterdrückung): ${Math.round(100 * good / rated.length)} % von ${rated.length} Messungen auf ±60 Cent, mittlere Abweichung ${Math.round(median(rated.map(p => p.cents)))} Cent`);
+  }
+}
+
+// ---------- Tonhöhe ----------
+function onFrame(f) {
+  listeners.forEach(l => l(f));
+  if (!stream) return;
+  lastFrame = f;
+  if (!playing || busy) return;
+  const p = positionAt(f.time - totalDelay());
+  if (p < playing.from) return;
+  const midi = f.frequency ? toMidi(f.frequency) : null;
+  const target = score.voices[own].notes.find(n => n.start <= p && p < n.end);
+  curve.push({ position: p, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null });
+}
+
+// ---------- Messungen ----------
+async function measure(f) {
+  if (busy) return;
+  pause(); busy = true;
+  const before = $('ec').checked, hadMic = !!stream;
+  for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'rewind', 'voice', 'file']) $(id).disabled = true;
+  try { await f(); } finally {
+    pause(); rawTap = null; busy = false; $('ec').checked = before; $('live').textContent = '';
+    for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'rewind', 'voice', 'file']) $(id).disabled = false;
+    if (hadMic) await startMic(); else stopMic();
+  }
+}
+
+/** Kurzer Gleitton 800 → 4000 Hz. */
+export function makeChirp(rate) {
+  const n = Math.round(rate * 0.04), T = n / rate;
+  return Float32Array.from({ length: n }, (_, i) => { const t = i / rate; return Math.sin(2 * Math.PI * (800 * t + 1600 * t * t / T)) * Math.sin(Math.PI * i / n) ** 2; });
+}
+/** Beste Übereinstimmung des Gleittons in x: Versatz in Samples und normierte Korrelation 0…1. */
+export function findChirp(x, chirp) {
+  let ec = 0, ex = 0, best = { offset: -1, match: 0 };
+  for (const c of chirp) ec += c * c;
+  for (let i = 0; i < chirp.length; i++) ex += x[i] * x[i];
+  for (let o = 0; o + chirp.length < x.length; o++) {
+    let r = 0;
+    for (let i = 0; i < chirp.length; i++) r += x[o + i] * chirp[i];
+    const match = Math.abs(r) / Math.sqrt(ec * Math.max(ex, 1e-9));
+    if (match > best.match) best = { offset: o, match };
+    ex += x[o + chirp.length] ** 2 - x[o] ** 2;
+  }
+  return best;
+}
+
+async function measureLatency() {
+  for (const ec of [false, true]) {
+    $('ec').checked = ec;
+    $('live').textContent = `Verzögerung wird gemessen (${modeKey()} Echounterdrückung) …`;
+    await startMic(); await sleep(800);
+    const chirp = makeChirp(ctx.sampleRate), audio = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
+    audio.copyToChannel(chirp, 0);
+    const delays = [];
+    for (let k = 0; k < 6; k++) {
+      rawTap = [];
+      const at = ctx.currentTime + 0.1, s = ctx.createBufferSource(), g = ctx.createGain();
+      g.gain.value = 0.6; s.buffer = audio; s.connect(g).connect(ctx.destination); s.start(at);
+      await sleep(900);
+      const blocks = rawTap; rawTap = null;
+      if (!blocks.length) continue;
+      const x = new Float32Array(blocks.reduce((n, b) => n + b.samples.length, 0));
+      let o = 0; for (const b of blocks) { x.set(b.samples, o); o += b.samples.length; }
+      const begin = blocks.at(-1).endTime - x.length / ctx.sampleRate;
+      const skip = Math.max(0, Math.round((at - begin) * ctx.sampleRate));
+      const hit = findChirp(x.subarray(skip), chirp);
+      if (hit.match > 0.35) delays.push(begin + (skip + hit.offset) / ctx.sampleRate - at);
+    }
+    if (delays.length >= 3) {
+      roundTrip[modeKey()] = median(delays);
+      log(`Gesamtverzögerung ${modeKey()} Echounterdrückung: ${ms(median(delays))} (${delays.length}/6 erkannt, Streuung ${ms(Math.max(...delays) - Math.min(...delays))}); outputLatency gemeldet ${ms(ctx.outputLatency)}`);
+    } else log(`Gesamtverzögerung ${modeKey()} Echounterdrückung: nicht messbar (${delays.length}/6 erkannt)${ec ? ' – normal, wenn die Unterdrückung gut arbeitet' : ' – Lautstärke erhöhen, Kopfhörer abziehen'}`);
+  }
+}
+
+async function measureEcho() {
+  const collect = async seconds => {
+    const frames = [], l = f => frames.push(f);
+    listeners.add(l); await sleep(seconds * 1000); listeners.delete(l);
+    if (!frames.length) throw new Error('Keine Daten vom Mikrofon');
+    return { dB: 20 * Math.log10(Math.sqrt(frames.reduce((a, f) => a + f.level ** 2, 0) / frames.length) + 1e-9),
+      pitched: Math.round(100 * frames.filter(f => f.frequency).length / frames.length), cost: median(frames.map(f => f.cost)) };
+  };
+  for (const ec of [false, true]) {
+    $('ec').checked = ec;
+    $('live').textContent = `Echo wird gemessen (${modeKey()} Echounterdrückung), bitte nicht singen …`;
+    await startMic(); await sleep(800);
+    const quiet = await collect(1.5);
+    await play(0); await sleep(1500);           // Einschwingen der Unterdrückung abwarten
+    const loud = await collect(5);
+    pause(); position = 0;
+    log(`Echo ${modeKey()} Echounterdrückung: Ruhe ${quiet.dB.toFixed(0)} dB, Wiedergabe ${loud.dB.toFixed(0)} dB; in ${loud.pitched} % der Zeit fälschlich ein Ton erkannt (Ruhe ${quiet.pitched} %). Rechenzeit je Messung ${loud.cost.toFixed(1)} ms von 20 ms`);
+  }
+}
+
+// ---------- Pianorolle ----------
+const canvas = $('roll'), g2 = canvas.getContext('2d'), SCALE = 80;
+function draw() {
+  requestAnimationFrame(draw);
+  if (!score) return;
+  const w = canvas.clientWidth, h = canvas.clientHeight, d = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) { canvas.width = Math.round(w * d); canvas.height = Math.round(h * d); }
+  g2.setTransform(d, 0, 0, d, 0, 0); g2.clearRect(0, 0, w, h);
+  const style = getComputedStyle(document.body), fg = style.color, line = style.getPropertyValue('--line');
+  const now = playing ? Math.max(playing.from, positionAt(ctx.currentTime - outputDelay())) : position;
+  const x0 = w * 0.35, x = p => x0 + (p - now) * SCALE;
+  const all = score.voices[own].notes.map(n => n.midi), lo = Math.min(...all) - 5, hi = Math.max(...all) + 8;
+  const row = h / (hi - lo + 1), y = m => h - (m - lo + 0.5) * row;
+  g2.font = '12px system-ui'; g2.textBaseline = 'middle';
+  for (const b of score.bars) if (x(b.time) > -30 && x(b.time) < w) {
+    g2.fillStyle = line; g2.fillRect(x(b.time), 0, 1, h); g2.fillStyle = fg; g2.fillText(b.number, x(b.time) + 4, 9);
+  }
+  score.voices.forEach((v, i) => {
+    g2.fillStyle = i === own ? '#2f7de1' : '#8e8e93';
+    for (const n of v.notes) if (x(n.end) > 0 && x(n.start) < w) {
+      g2.globalAlpha = i === own ? (n.start <= now && now < n.end ? 1 : 0.65) : 0.3;
+      g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * SCALE - 1.5), row * 0.84);
+    }
+  });
+  g2.globalAlpha = 1;
+  const color = c => c == null ? fg : Math.abs(c) <= 30 ? '#28a745' : Math.abs(c) <= 60 ? '#ff9500' : '#e02020';
+  g2.lineWidth = 3; g2.lineCap = 'round';
+  for (let i = 1; i < curve.length; i++) {
+    const a = curve[i - 1], b = curve[i];
+    if (a.midi == null || b.midi == null || b.position - a.position > 0.1 || b.position < a.position || x(b.position) < 0 || x(a.position) > w) continue;
+    g2.strokeStyle = color(b.cents); g2.beginPath(); g2.moveTo(x(a.position), y(a.midi)); g2.lineTo(x(b.position), y(b.midi)); g2.stroke();
+  }
+  g2.fillStyle = fg; for (let m = Math.ceil(lo / 12) * 12; m <= hi; m += 12) g2.fillText(noteName(m), 4, y(m));
+  g2.fillStyle = '#e02020'; g2.fillRect(x0 - 1, 0, 2, h);
+  if (busy) return;
+  if (lastFrame?.frequency) {
+    const m = toMidi(lastFrame.frequency), r = Math.round(m), c = Math.round(100 * (m - r));
+    $('live').textContent = `Gesungen: ${noteName(r)} ${c >= 0 ? '+' : '−'}${Math.abs(c)} Cent`;
+    g2.fillStyle = fg; g2.beginPath(); g2.arc(x0, y(m), 4, 0, 7); g2.fill();
+  } else $('live').textContent = stream ? 'Mikrofon hört zu' : '';
+}
+
+let drag = null;
+canvas.onpointerdown = e => { if (!playing && !busy) { drag = { x: e.clientX, position }; canvas.setPointerCapture(e.pointerId); } };
+canvas.onpointermove = e => { if (drag) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / SCALE)); };
+canvas.onpointerup = canvas.onpointercancel = () => { drag = null; };
+
+// ---------- Bedienung ----------
+function show(s) {
+  pause(); score = s; position = 0; curve = []; own = s.suggested;
+  $('title').textContent = s.title;
+  $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label, i, false, i === own)));
+  log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
+}
+const restart = () => { if (playing) { pause(); return play(); } };
+$('mic').onclick = guarded(() => stream ? stopMic() : startMic());
+$('play').onclick = guarded(() => playing ? pause() : play());
+$('rewind').onclick = guarded(() => { const was = playing; pause(); position = 0; curve = []; if (was) return play(); });
+$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; return restart(); });
+$('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
+$('tempo').onchange = $('others').onchange = guarded(restart);
+$('ec').onchange = guarded(() => { if (stream) return startMic(); });
+$('file').onchange = guarded(async () => { const f = $('file').files[0]; $('file').value = ''; if (f) show(await loadScore(f)); });
+$('latency').onclick = guarded(() => measure(measureLatency));
+$('echo').onclick = guarded(() => measure(measureEcho));
+$('copy').onclick = guarded(async () => { await navigator.clipboard.writeText($('log').textContent); $('copy').textContent = 'Kopiert'; setTimeout(() => { $('copy').textContent = 'Protokoll kopieren'; }, 1500); });
+
+// Sperrtest: Lief die Audio-Uhr weiter, während die Seite nicht sichtbar war?
+let hidden = null;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hidden = { wall: Date.now(), audio: ctx?.currentTime ?? 0, playing: !!playing };
+  else if (hidden) {
+    const wall = (Date.now() - hidden.wall) / 1000, audio = (ctx?.currentTime ?? 0) - hidden.audio;
+    if (hidden.playing) log(`Im Hintergrund/gesperrt: ${wall.toFixed(1)} s, Audio lief davon ${audio.toFixed(1)} s`);
+    hidden = null;
+    if (playing && ctx.state !== 'running') { pause(); log('Wiedergabe war unterbrochen, bitte neu starten'); }
+  }
+});
+
+log(navigator.userAgent);
+log(`Als App gestartet: ${matchMedia('(display-mode: standalone)').matches ? 'ja' : 'nein'}, HTTPS: ${isSecureContext ? 'ja' : 'nein'}`);
+show(demoScore());
+draw();
+navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
+export const debug = { get curve() { return curve; }, get score() { return score; }, roundTrip, show, loadScore };
