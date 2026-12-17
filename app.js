@@ -7,7 +7,7 @@ const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
 const toMidi = f => 69 + 12 * Math.log2(f / 440);
 
-let score, own = 0, ctx, bus, wave, stream, source, capture, worker;
+let score, own = 0, ctx, bus, out, callSink, callPlayer, wave, stream, source, capture, worker;
 let playing = null;            // { at: AudioContext-Zeit, from: Stelle im Stück, rate }
 let position = 0, next = [], timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
 const roundTrip = {};          // gemessene Gesamtverzögerung je Modus, Sekunden
@@ -39,6 +39,24 @@ async function ensureAudio() {
   if (ctx.state !== 'running') await ctx.resume();
 }
 
+/**
+ * Wählt den Ausgang. iOS senkt bei Echounterdrückung „anderen“ Ton ab, sobald jemand singt. Versuch: Ton als
+ * MediaStream abspielen wie die Gegenseite eines Telefonats, dann zählt er hoffentlich nicht als „anderer“ Ton.
+ */
+async function route() {
+  if (!ctx) return;
+  const call = !!stream && $('ec').checked && $('call').checked;
+  if (call && !callSink) {
+    callSink = ctx.createMediaStreamDestination();
+    callPlayer = new Audio(); callPlayer.srcObject = callSink.stream;
+  }
+  if (call) await callPlayer.play(); else callPlayer?.pause();
+  const target = call ? callSink : ctx.destination;
+  if (target !== out) log(`Ausgabe: ${call ? 'Telefonkanal' : 'normal'}`);
+  out = target;
+  if (playing) { bus.disconnect(); bus.connect(out); }
+}
+
 async function startMic() {
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
   stopMic();
@@ -66,6 +84,7 @@ async function startMic() {
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
   $('mic').textContent = 'Mikrofon ausschalten';
+  await route();
 }
 function stopMic() {
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
@@ -81,9 +100,9 @@ const totalDelay = () => roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay()
 const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
 
 async function play(from = position) {
-  await ensureAudio();
+  await ensureAudio(); await route();
   if (from >= score.duration - 0.05) from = 0;
-  bus = ctx.createGain(); bus.gain.value = 0.7; bus.connect(ctx.destination);
+  bus = ctx.createGain(); bus.gain.value = 0.7; bus.connect(out);
   playing = { at: ctx.currentTime + 0.15, from, rate: $('tempo').value / 100 };
   next = score.voices.map(v => v.notes.findIndex(n => n.end > from + 0.02));
   curve = curve.filter(p => p.position < from);
@@ -150,11 +169,11 @@ async function measure(f) {
   if (busy) return;
   pause(); busy = true;
   const before = $('ec').checked, hadMic = !!stream;
-  for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'rewind', 'voice', 'file']) $(id).disabled = true;
+  for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = true;
   try { await f(); } finally {
     pause(); rawTap = null; busy = false; $('ec').checked = before; $('live').textContent = '';
-    for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'rewind', 'voice', 'file']) $(id).disabled = false;
-    if (hadMic) await startMic(); else stopMic();
+    for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = false;
+    if (hadMic) await startMic(); else { stopMic(); await route(); }
   }
 }
 
@@ -189,7 +208,7 @@ async function measureLatency() {
     for (let k = 0; k < 6; k++) {
       rawTap = [];
       const at = ctx.currentTime + 0.1, s = ctx.createBufferSource(), g = ctx.createGain();
-      g.gain.value = 0.6; s.buffer = audio; s.connect(g).connect(ctx.destination); s.start(at);
+      g.gain.value = 0.6; s.buffer = audio; s.connect(g).connect(out); s.start(at);
       await sleep(900);
       const blocks = rawTap; rawTap = null;
       if (!blocks.length) continue;
@@ -283,13 +302,14 @@ function show(s) {
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
 }
 const restart = () => { if (playing) { pause(); return play(); } };
-$('mic').onclick = guarded(() => stream ? stopMic() : startMic());
+$('mic').onclick = guarded(() => { if (!stream) return startMic(); stopMic(); return route(); });
 $('play').onclick = guarded(() => playing ? pause() : play());
 $('rewind').onclick = guarded(() => { const was = playing; pause(); position = 0; curve = []; if (was) return play(); });
 $('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; return restart(); });
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = $('others').onchange = guarded(restart);
 $('ec').onchange = guarded(() => { if (stream) return startMic(); });
+$('call').onchange = guarded(route);
 $('file').onchange = guarded(async () => { const f = $('file').files[0]; $('file').value = ''; if (f) show(await loadScore(f)); });
 $('latency').onclick = guarded(() => measure(measureLatency));
 $('echo').onclick = guarded(() => measure(measureEcho));
