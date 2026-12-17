@@ -58,6 +58,7 @@ async function route() {
 }
 
 async function startMic() {
+  take = null; $('save').disabled = true;
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
   stopMic();
   if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
@@ -74,6 +75,7 @@ async function startMic() {
   capture = new AudioWorkletNode(ctx, 'capture', { channelCount: 1, channelCountMode: 'explicit' });
   capture.port.onmessage = ({ data }) => {
     if (rawTap) rawTap.push({ samples: data.samples.slice(), endTime: data.endTime });
+    record(data);
     worker.postMessage(data, [data.samples.buffer]);
   };
   source.connect(capture).connect(ctx.destination);   // gibt nur Stille aus, hält den Knoten aber am Laufen
@@ -141,11 +143,66 @@ function pause() {
   const rated = curve.filter(p => p.cents != null);
   if (fresh && rated.length > 25 && !busy) {
     fresh = false;
-    const good = rated.filter(p => Math.abs(p.cents) <= 60).length;
-    log(`Mitsingen (${modeKey()} Echounterdrückung): ${Math.round(100 * good / rated.length)} % von ${rated.length} Messungen auf ±60 Cent, mittlere Abweichung ${Math.round(median(rated.map(p => p.cents)))} Cent`);
-    const onNote = curve.filter(p => p.target), share = f => Math.round(100 * onNote.filter(f).length / onNote.length);
-    const octave = rated.filter(p => Math.abs(p.cents) > 600 && Math.abs(p.cents - 1200 * Math.round(p.cents / 1200)) <= 60).length;
-    log(`  davon Oktave daneben, sonst richtig: ${Math.round(100 * octave / rated.length)} %; während der Noten: ${share(p => p.silent)} % Stille, ${share(p => !p.silent && p.midi == null)} % kein klarer Ton; Pegel bei erkanntem Ton ${dB(median(rated.map(p => p.level)))} dB; Verzögerung angesetzt ${ms(totalDelay())}`);
+    report(rated);
+  }
+}
+
+const noteAt = (voice, p) => score.voices[voice].notes.find(n => n.start <= p && p < n.end);
+
+/** Auswertung des letzten Durchgangs, soll zeigen, woher falsche Töne kommen. */
+function report(rated) {
+  const percent = (n, of) => `${Math.round(100 * n / Math.max(1, of))} %`;
+  const onNote = curve.filter(p => p.target), good = rated.filter(p => Math.abs(p.cents) <= 60), wrong = rated.filter(p => Math.abs(p.cents) > 60);
+  log(`Mitsingen (${modeKey()} Echounterdrückung, ${out === ctx.destination ? 'normal' : 'Telefonkanal'}): ${percent(good.length, rated.length)} von ${rated.length} Messungen auf ±60 Cent, mittlere Abweichung ${Math.round(median(rated.map(p => p.cents)))} Cent`);
+  const bins = {};
+  for (const p of rated) { const k = Math.round(p.cents / 100); bins[k] = (bins[k] ?? 0) + 1; }
+  log(`  Abweichung in Halbtönen: ${Object.entries(bins).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k > 0 ? '+' : ''}${k}: ${percent(n, rated.length)}`).join(', ')}`);
+  const others = wrong.filter(p => score.voices.some((_, v) => { const n = v !== own && noteAt(v, p.position); return n && Math.abs(p.midi - n.midi) <= 0.6; }));
+  log(`  falsche Messungen auf dem Ton einer anderen Stimme: ${percent(others.length, wrong.length)}; Pegel richtig ${good.length ? dB(median(good.map(p => p.level))) : '–'} dB, falsch ${wrong.length ? dB(median(wrong.map(p => p.level))) : '–'} dB`);
+  // Passt die Kurve besser, wenn man sie zeitlich verschiebt?
+  let best = { hits: -1 };
+  for (let k = -6; k <= 16; k++) {
+    const shift = k * 0.05;
+    const hits = rated.filter(p => { const n = noteAt(own, p.position - shift * p.rate); return n && Math.abs(p.midi - n.midi) <= 0.6; }).length;
+    if (hits > best.hits || (hits === best.hits && Math.abs(shift) < Math.abs(best.shift))) best = { hits, shift };
+  }
+  log(`  Verzögerung angesetzt ${ms(totalDelay())}; am besten passt ${best.shift >= 0 ? '+' : '−'}${Math.round(Math.abs(best.shift) * 1000)} ms zusätzlich (${percent(best.hits, rated.length)} richtig)`);
+  let jumps = 0;
+  for (let i = 1; i < curve.length; i++) if (curve[i].midi != null && curve[i - 1].midi != null && Math.abs(curve[i].midi - curve[i - 1].midi) > 2.5) jumps++;
+  log(`  Sprünge über 2,5 Halbtöne: ${jumps}; während der Noten ${percent(onNote.filter(p => p.silent).length, onNote.length)} Stille, ${percent(onNote.filter(p => !p.silent && p.midi == null).length, onNote.length)} kein klarer Ton`);
+}
+
+// ---------- Aufnahme zur Fehlersuche ----------
+// Letzter Durchgang, unbearbeitet, nur im Arbeitsspeicher. Verlässt das Gerät erst über „Aufnahme sichern“.
+let take = null;
+function record(data) {
+  if (!playing || busy) return;
+  if (!take || take.playing !== playing) {
+    const begin = positionAt(data.endTime - data.samples.length / ctx.sampleRate);
+    take = { playing, begin, rate: playing.rate, sampleRate: ctx.sampleRate, voice: score.voices[own].label, mode: modeKey(), delay: totalDelay(), blocks: [] };
+    $('save').disabled = false;
+  }
+  if (take.blocks.length < 15000) take.blocks.push(data.samples.slice());   // höchstens 5 Minuten
+}
+/** 32-Bit-Float-WAV: Der Pegel ist teils so klein, dass 16 Bit Auflösung kosten würden. */
+function wav({ blocks, sampleRate }) {
+  const bytes = 4 * blocks.reduce((n, b) => n + b.length, 0), head = new DataView(new ArrayBuffer(44));
+  const text = (o, s) => [...s].forEach((c, i) => head.setUint8(o + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); head.setUint32(4, 36 + bytes, true); text(8, 'WAVEfmt '); head.setUint32(16, 16, true);
+  head.setUint16(20, 3, true); head.setUint16(22, 1, true); head.setUint32(24, sampleRate, true); head.setUint32(28, 4 * sampleRate, true);
+  head.setUint16(32, 4, true); head.setUint16(34, 32, true); text(36, 'data'); head.setUint32(40, bytes, true);
+  return new Blob([head, ...blocks], { type: 'audio/wav' });
+}
+async function saveTake() {
+  // Für die Auswertung nötige Angaben stehen im Namen
+  const name = `gesang_${take.voice}_ab${take.begin.toFixed(3)}s_tempo${Math.round(take.rate * 100)}_${take.mode}EC_verz${Math.round(take.delay * 1000)}ms.wav`.replace(/[^\w.\-äöüÄÖÜß]+/g, '-');
+  const file = new File([wav(take)], name, { type: 'audio/wav' });
+  log(`Aufnahme: ${name}`);
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') throw e; }
+  } else {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   }
 }
 
@@ -158,9 +215,9 @@ function onFrame(f) {
   const p = positionAt(f.time - totalDelay());
   if (p < playing.from) return;
   const midi = f.frequency ? toMidi(f.frequency) : null;
-  const target = score.voices[own].notes.find(n => n.start <= p && p < n.end);
+  const target = noteAt(own, p);
   curve.push({ position: p, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null,
-    level: f.level, silent: f.silent, target: !!target });
+    rate: playing.rate, level: f.level, silent: f.silent, target: !!target });
   fresh = true;
 }
 
@@ -248,7 +305,8 @@ async function measureEcho() {
 }
 
 // ---------- Pianorolle ----------
-const canvas = $('roll'), g2 = canvas.getContext('2d'), SCALE = 80;
+const canvas = $('roll'), g2 = canvas.getContext('2d');
+let scale = 80;   // Punkte je Sekunde
 function draw() {
   requestAnimationFrame(draw);
   if (!score) return;
@@ -257,8 +315,11 @@ function draw() {
   g2.setTransform(d, 0, 0, d, 0, 0); g2.clearRect(0, 0, w, h);
   const style = getComputedStyle(document.body), fg = style.color, line = style.getPropertyValue('--line');
   const now = playing ? Math.max(playing.from, positionAt(ctx.currentTime - outputDelay())) : position;
-  const x0 = w * 0.35, x = p => x0 + (p - now) * SCALE;
-  const all = score.voices[own].notes.map(n => n.midi), lo = Math.min(...all) - 5, hi = Math.max(...all) + 8;
+  const x0 = w * 0.35, x = p => x0 + (p - now) * scale;
+  let lo = Infinity, hi = -Infinity;
+  for (const n of score.voices[own].notes) { lo = Math.min(lo, n.midi - 5); hi = Math.max(hi, n.midi + 8); }
+  // Angehalten: auch Ausreißer der Kurve zeigen
+  if (!playing) for (const p of curve) if (p.midi != null) { lo = Math.min(lo, Math.max(31, Math.floor(p.midi) - 1)); hi = Math.max(hi, Math.min(86, Math.ceil(p.midi) + 1)); }
   const row = h / (hi - lo + 1), y = m => h - (m - lo + 0.5) * row;
   g2.font = '12px system-ui'; g2.textBaseline = 'middle';
   for (const b of score.bars) if (x(b.time) > -30 && x(b.time) < w) {
@@ -268,7 +329,7 @@ function draw() {
     g2.fillStyle = i === own ? '#2f7de1' : '#8e8e93';
     for (const n of v.notes) if (x(n.end) > 0 && x(n.start) < w) {
       g2.globalAlpha = i === own ? (n.start <= now && now < n.end ? 1 : 0.65) : 0.3;
-      g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * SCALE - 1.5), row * 0.84);
+      g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
     }
   });
   g2.globalAlpha = 1;
@@ -279,7 +340,7 @@ function draw() {
     if (a.midi == null || b.midi == null || b.position - a.position > 0.1 || b.position < a.position || x(b.position) < 0 || x(a.position) > w) continue;
     g2.strokeStyle = color(b.cents); g2.beginPath(); g2.moveTo(x(a.position), y(a.midi)); g2.lineTo(x(b.position), y(b.midi)); g2.stroke();
   }
-  g2.fillStyle = fg; for (let m = Math.ceil(lo / 12) * 12; m <= hi; m += 12) g2.fillText(noteName(m), 4, y(m));
+  g2.fillStyle = fg; for (let m = lo; m <= hi; m++) if (row >= 13 || m % 12 === 0) g2.fillText(noteName(m), 4, y(m));
   g2.fillStyle = '#e02020'; g2.fillRect(x0 - 1, 0, 2, h);
   if (busy) return;
   if (lastFrame?.frequency) {
@@ -291,7 +352,7 @@ function draw() {
 
 let drag = null;
 canvas.onpointerdown = e => { if (!playing && !busy) { drag = { x: e.clientX, position }; canvas.setPointerCapture(e.pointerId); } };
-canvas.onpointermove = e => { if (drag) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / SCALE)); };
+canvas.onpointermove = e => { if (drag) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale)); };
 canvas.onpointerup = canvas.onpointercancel = () => { drag = null; };
 
 // ---------- Bedienung ----------
@@ -309,6 +370,9 @@ $('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; retur
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = $('others').onchange = guarded(restart);
 $('ec').onchange = guarded(() => { if (stream) return startMic(); });
+$('zoomTime').oninput = () => { scale = +$('zoomTime').value; };
+$('zoomPitch').oninput = () => { canvas.style.height = `${$('zoomPitch').value}px`; };
+$('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
 $('file').onchange = guarded(async () => { const f = $('file').files[0]; $('file').value = ''; if (f) show(await loadScore(f)); });
 $('latency').onclick = guarded(() => measure(measureLatency));

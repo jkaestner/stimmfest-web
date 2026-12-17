@@ -43,6 +43,10 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
 <canvas id="roll"></canvas>
 <div id="live"></div>
 <div class="row">
+  <label class="range">Zoom Zeit <input id="zoomTime" type="range" min="20" max="400" value="80"></label>
+  <label class="range">Zoom Tonhöhe <input id="zoomPitch" type="range" min="300" max="1200" value="300"></label>
+</div>
+<div class="row">
   <label class="range">Tempo <input id="tempo" type="range" min="50" max="125" value="100"><span id="tempoText">100 %</span></label>
   <label class="range">Andere Stimmen <input id="others" type="range" min="0" max="100" value="35"></label>
 </div>
@@ -57,7 +61,8 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
 </div>
 <p>Sperrtest: Wiedergabe starten, Gerät etwa 10 s sperren, wieder entsperren. Das Ergebnis steht im Protokoll.</p>
 <h2>Protokoll</h2>
-<div class="row"><button id="copy">Protokoll kopieren</button></div>
+<div class="row"><button id="copy">Protokoll kopieren</button><button id="save" disabled>Aufnahme sichern</button></div>
+<p>„Aufnahme sichern“ gibt den letzten Durchgang vom Mikrofon als Datei weiter, etwa per AirDrop. Vorher bleibt er nur auf diesem Gerät.</p>
 <pre id="log"></pre>
 <script type="module" src="app.js"></script>
 </body>
