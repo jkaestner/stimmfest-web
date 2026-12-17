@@ -30,8 +30,7 @@ const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 async function ensureAudio() {
   if (!ctx) {
     if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
-    // Feste Rate: Mit Bluetooth-Mikrofon nähme iOS sonst 16 kHz und bliebe auch danach dabei
-    ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+    ctx = new AudioContext({ latencyHint: 'interactive' });
     // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
     const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
     wave = ctx.createPeriodicWave(real, imag);
@@ -84,13 +83,8 @@ async function startMic() {
   const open = deviceId => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
   const choice = $('input').value;
   stream = await open(choice);
-  // Gerätenamen gibt es erst nach der Erlaubnis. Ohne eigene Wahl das eingebaute Mikrofon nehmen, nicht das der Kopfhörer.
+  // Gerätenamen gibt es erst nach der Erlaubnis
   const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
-  const builtIn = inputs.find(d => /iphone|ipad/i.test(d.label));
-  if (!choice && builtIn && stream.getAudioTracks()[0].label !== builtIn.label) {
-    stream.getTracks().forEach(t => t.stop());
-    stream = await open(builtIn.deviceId);
-  }
   $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
   $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
   await ensureAudio();
