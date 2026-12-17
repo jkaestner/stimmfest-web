@@ -30,13 +30,32 @@ const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 async function ensureAudio() {
   if (!ctx) {
     if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
-    ctx = new AudioContext({ latencyHint: 'interactive' });
+    // Feste Rate: Mit Bluetooth-Mikrofon nähme iOS sonst 16 kHz und bliebe auch danach dabei
+    ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
     // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
     const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
     wave = ctx.createPeriodicWave(real, imag);
     ctx.onstatechange = () => log(`Audio-Zustand: ${ctx.state}`);
   }
   if (ctx.state !== 'running') await ctx.resume();
+  await (pianoReady ??= loadPiano());
+}
+
+// Klaviertöne (FluidR3, MIT-Lizenz), benannt nach der MIDI-Nummer; dazwischen wird umgestimmt
+const ROOTS = [38, 42, 46, 50, 54, 58, 62, 66, 70, 74, 78, 84];
+const pianoFiles = ROOTS.map(r => fetch(`klavier/${r}.m4a`).then(a => a.ok ? a.arrayBuffer() : Promise.reject(new Error(`HTTP ${a.status}`))));
+pianoFiles.forEach(p => p.catch(() => {}));
+let piano = null, pianoReady = null;
+async function loadPiano() {
+  try {
+    piano = await Promise.all(pianoFiles.map(async (file, i) => {
+      const buffer = await ctx.decodeAudioData(await file), x = buffer.getChannelData(0);
+      let peak = 0; for (const v of x) peak = Math.max(peak, Math.abs(v));
+      // Vorlauf des Audioformats überspringen (je Browser verschieden lang)
+      return { root: ROOTS[i], buffer, skip: Math.max(0, x.findIndex(v => Math.abs(v) > 0.02 * peak) / buffer.sampleRate - 0.001) };
+    }));
+    log('Klang: Klavier');
+  } catch (e) { piano = null; log(`Klavierklang nicht geladen (${e.message}), Ersatzton`); }
 }
 
 /**
@@ -62,7 +81,18 @@ async function startMic() {
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
   stopMic();
   if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
-  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false } });
+  const open = deviceId => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
+  const choice = $('input').value;
+  stream = await open(choice);
+  // Gerätenamen gibt es erst nach der Erlaubnis. Ohne eigene Wahl das eingebaute Mikrofon nehmen, nicht das der Kopfhörer.
+  const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
+  const builtIn = inputs.find(d => /iphone|ipad/i.test(d.label));
+  if (!choice && builtIn && stream.getAudioTracks()[0].label !== builtIn.label) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = await open(builtIn.deviceId);
+  }
+  $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
+  $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
   await ensureAudio();
   if (!worker) {
     await ctx.audioWorklet.addModule('capture-worklet.js');
@@ -96,15 +126,16 @@ function stopMic() {
 }
 
 // ---------- Wiedergabe ----------
-const outputDelay = () => ctx?.outputLatency || ctx?.baseLatency || 0;
+const extraDelay = () => $('extra').value / 1000;   // Bluetooth-Kopfhörer: meldet der Browser nicht
+const outputDelay = () => (ctx?.outputLatency || ctx?.baseLatency || 0) + extraDelay();
 const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
-const totalDelay = () => roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() + 0.03;
+const totalDelay = () => (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
 const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
 
 async function play(from = position) {
   await ensureAudio(); await route();
   if (from >= score.duration - 0.05) from = 0;
-  bus = ctx.createGain(); bus.gain.value = 0.7; bus.connect(out);
+  bus = ctx.createGain(); bus.gain.value = Math.min(0.7, 1.5 / (1 + (score.voices.length - 1) * $('others').value / 100));   // Reserve gegen Übersteuern bus.connect(out);
   playing = { at: ctx.currentTime + 0.15, from, rate: $('tempo').value / 100 };
   next = score.voices.map(v => v.notes.findIndex(n => n.end > from + 0.02));
   curve = curve.filter(p => p.position < from);
@@ -127,7 +158,16 @@ function schedule() {
 }
 function tone(midi, at, end, volume) {
   if (end - at < 0.03) return;
-  const o = ctx.createOscillator(), g = ctx.createGain();
+  const g = ctx.createGain();
+  if (piano) {
+    const s = piano.find(p => p.root >= midi) ?? piano.at(-1), b = ctx.createBufferSource(), level = volume * 3;
+    b.buffer = s.buffer; b.playbackRate.value = 2 ** ((midi - s.root) / 12);
+    g.gain.setValueAtTime(level, at); g.gain.setValueAtTime(level, Math.max(at, end - 0.02)); g.gain.linearRampToValueAtTime(0, end + 0.08);
+    b.connect(g).connect(bus); b.start(at, s.skip); b.stop(end + 0.09);
+    b.onended = () => g.disconnect();
+    return;
+  }
+  const o = ctx.createOscillator();
   o.setPeriodicWave(wave); o.frequency.value = 440 * 2 ** ((midi - 69) / 12);
   g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(volume, at + 0.015);
   g.gain.setValueAtTime(volume, Math.max(at + 0.015, end - 0.05)); g.gain.linearRampToValueAtTime(0, end);
@@ -226,10 +266,10 @@ async function measure(f) {
   if (busy) return;
   pause(); busy = true;
   const before = $('ec').checked, hadMic = !!stream;
-  for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = true;
+  for (const id of ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = true;
   try { await f(); } finally {
     pause(); rawTap = null; busy = false; $('ec').checked = before; $('live').textContent = '';
-    for (const id of ['latency', 'echo', 'play', 'mic', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = false;
+    for (const id of ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = false;
     if (hadMic) await startMic(); else { stopMic(); await route(); }
   }
 }
@@ -370,6 +410,8 @@ $('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; retur
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = $('others').onchange = guarded(restart);
 $('ec').onchange = guarded(() => { if (stream) return startMic(); });
+$('input').onchange = guarded(() => { if (stream) return startMic(); });
+$('extra').oninput = () => { $('extraText').textContent = `${$('extra').value} ms`; };
 $('zoomTime').oninput = () => { scale = +$('zoomTime').value; };
 $('zoomPitch').oninput = () => { canvas.style.height = `${$('zoomPitch').value}px`; };
 $('save').onclick = guarded(saveTake);

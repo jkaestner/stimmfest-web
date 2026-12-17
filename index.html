@@ -50,6 +50,10 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
   <label class="range">Tempo <input id="tempo" type="range" min="50" max="125" value="100"><span id="tempoText">100 %</span></label>
   <label class="range">Andere Stimmen <input id="others" type="range" min="0" max="100" value="35"></label>
 </div>
+<div class="row">
+  <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>
+  <label class="range">Bluetooth-Ausgleich <input id="extra" type="range" min="0" max="500" step="10" value="0"><span id="extraText">0 ms</span></label>
+</div>
 <label class="check"><input id="ec" type="checkbox"> Echounterdrückung (ohne Kopfhörer)</label>
 <label class="check"><input id="call" type="checkbox" checked> Versuch: gleichmäßige Lautstärke bei Echounterdrückung</label>
 
