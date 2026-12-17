@@ -9,7 +9,7 @@ const toMidi = f => 69 + 12 * Math.log2(f / 440);
 
 let score, own = 0, ctx, bus, wave, stream, source, capture, worker;
 let playing = null;            // { at: AudioContext-Zeit, from: Stelle im Stück, rate }
-let position = 0, next = [], timer, curve = [], lastFrame = null, rawTap = null, busy = false;
+let position = 0, next = [], timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
 const roundTrip = {};          // gemessene Gesamtverzögerung je Modus, Sekunden
 const listeners = new Set();
 
@@ -23,6 +23,7 @@ function fail(error) {
   log(`FEHLER ${error.name}: ${error.message}`);
 }
 const guarded = f => async (...args) => { $('error').textContent = ''; try { await f(...args); } catch (e) { fail(e); } };
+const dB = x => Math.round(20 * Math.log10(x + 1e-9));
 const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 
 // ---------- Audio ----------
@@ -76,7 +77,7 @@ function stopMic() {
 // ---------- Wiedergabe ----------
 const outputDelay = () => ctx?.outputLatency || ctx?.baseLatency || 0;
 const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
-const totalDelay = () => roundTrip[modeKey()] ?? outputDelay() + 0.03;
+const totalDelay = () => roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() + 0.03;
 const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
 
 async function play(from = position) {
@@ -119,9 +120,13 @@ function pause() {
   const old = bus; old.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => old.disconnect(), 100);
   $('play').textContent = 'Start';
   const rated = curve.filter(p => p.cents != null);
-  if (rated.length > 25 && !busy) {
+  if (fresh && rated.length > 25 && !busy) {
+    fresh = false;
     const good = rated.filter(p => Math.abs(p.cents) <= 60).length;
     log(`Mitsingen (${modeKey()} Echounterdrückung): ${Math.round(100 * good / rated.length)} % von ${rated.length} Messungen auf ±60 Cent, mittlere Abweichung ${Math.round(median(rated.map(p => p.cents)))} Cent`);
+    const onNote = curve.filter(p => p.target), share = f => Math.round(100 * onNote.filter(f).length / onNote.length);
+    const octave = rated.filter(p => Math.abs(p.cents) > 600 && Math.abs(p.cents - 1200 * Math.round(p.cents / 1200)) <= 60).length;
+    log(`  davon Oktave daneben, sonst richtig: ${Math.round(100 * octave / rated.length)} %; während der Noten: ${share(p => p.silent)} % Stille, ${share(p => !p.silent && p.midi == null)} % kein klarer Ton; Pegel bei erkanntem Ton ${dB(median(rated.map(p => p.level)))} dB; Verzögerung angesetzt ${ms(totalDelay())}`);
   }
 }
 
@@ -135,7 +140,9 @@ function onFrame(f) {
   if (p < playing.from) return;
   const midi = f.frequency ? toMidi(f.frequency) : null;
   const target = score.voices[own].notes.find(n => n.start <= p && p < n.end);
-  curve.push({ position: p, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null });
+  curve.push({ position: p, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null,
+    level: f.level, silent: f.silent, target: !!target });
+  fresh = true;
 }
 
 // ---------- Messungen ----------
@@ -206,7 +213,8 @@ async function measureEcho() {
     listeners.add(l); await sleep(seconds * 1000); listeners.delete(l);
     if (!frames.length) throw new Error('Keine Daten vom Mikrofon');
     return { dB: 20 * Math.log10(Math.sqrt(frames.reduce((a, f) => a + f.level ** 2, 0) / frames.length) + 1e-9),
-      pitched: Math.round(100 * frames.filter(f => f.frequency).length / frames.length), cost: median(frames.map(f => f.cost)) };
+      pitched: Math.round(100 * frames.filter(f => f.frequency).length / frames.length), silent: Math.round(100 * frames.filter(f => f.silent).length / frames.length),
+      cost: frames.reduce((a, f) => a + f.cost, 0) / Math.max(1, frames.filter(f => !f.silent).length) };
   };
   for (const ec of [false, true]) {
     $('ec').checked = ec;
@@ -216,7 +224,7 @@ async function measureEcho() {
     await play(0); await sleep(1500);           // Einschwingen der Unterdrückung abwarten
     const loud = await collect(5);
     pause(); position = 0;
-    log(`Echo ${modeKey()} Echounterdrückung: Ruhe ${quiet.dB.toFixed(0)} dB, Wiedergabe ${loud.dB.toFixed(0)} dB; in ${loud.pitched} % der Zeit fälschlich ein Ton erkannt (Ruhe ${quiet.pitched} %). Rechenzeit je Messung ${loud.cost.toFixed(1)} ms von 20 ms`);
+    log(`Echo ${modeKey()} Echounterdrückung: Ruhe ${quiet.dB.toFixed(0)} dB, Wiedergabe ${loud.dB.toFixed(0)} dB; in ${loud.pitched} % der Zeit fälschlich ein Ton erkannt (Ruhe ${quiet.pitched} %), ${loud.silent} % unter der Stilleschwelle. Rechenzeit je Messung ${loud.cost.toFixed(1)} ms von 20 ms`);
   }
 }
 

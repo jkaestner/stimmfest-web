@@ -1,5 +1,6 @@
 // YIN mit Oktavprüfung und Median, übertragen aus Ton/PitchDetector.swift.
-const threshold = 0.15, minClarity = 0.65, octaveRatio = 0.3, octaveFloor = 0.05, octaveMinFrequency = 72, silenceRMS = 0.005;
+const threshold = 0.15, minClarity = 0.65, octaveRatio = 0.3, octaveFloor = 0.05, octaveMinFrequency = 72, 
+  silenceRMS = 0.0002;   // −74 dB: iPhone-Mikrofone liefern im Browser ohne Echounterdrückung sehr kleine Pegel
 let sampleRate, tauMin, tauMax, size, length, diff, cmnd, buffer, filled, recent;
 
 function setup(rate) {
@@ -64,12 +65,13 @@ onmessage = ({ data }) => {
   sum = 0;
   for (let i = 0; i < length; i++) sum += buffer[i] * buffer[i];
   const t0 = performance.now();
-  let frequency = Math.sqrt(sum / length) >= silenceRMS ? detect(buffer) : null;
+  const silent = Math.sqrt(sum / length) < silenceRMS;
+  let frequency = silent ? null : detect(buffer);
   const cost = performance.now() - t0;
   if (frequency) {
     recent.push(frequency); if (recent.length > 5) recent.shift();
     frequency = [...recent].sort((a, b) => a - b)[recent.length >> 1];
   } else recent = [];
   // Fenstermitte und Median-Verzögerung (2 Schritte) abziehen
-  postMessage({ time: data.endTime - length / 2 / sampleRate - 2 * x.length / sampleRate, frequency, level, cost });
+  postMessage({ time: data.endTime - length / 2 / sampleRate - 2 * x.length / sampleRate, frequency, level, silent, cost });
 };
