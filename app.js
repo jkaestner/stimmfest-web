@@ -118,6 +118,7 @@ async function startMic() {
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
   $('mic').textContent = 'Mikrofon ausschalten';
+  $('ecHint').hidden = $('ec').checked;
   await route();
 }
 function stopMic() {
@@ -126,6 +127,7 @@ function stopMic() {
   stream = source = capture = null; lastFrame = null;
   sessionType();
   $('mic').textContent = 'Mikrofon einschalten';
+  $('ecHint').hidden = true;
 }
 
 // ---------- Wiedergabe ----------
