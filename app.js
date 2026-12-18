@@ -517,6 +517,7 @@ function setPitchView(center, span) {
   pitchLo = center - span / 2; pitchHi = center + span / 2;
 }
 let view = null;  // zuletzt gezeichnet: { x0, now }
+let playhead = 0.35;   // Lage der roten Linie (Anteil der Breite), verschiebbar
 const shown = {};
 function setText(id, text) { if (shown[id] !== text) $(id).textContent = shown[id] = text; }
 /** Stimme, deren Liedtext gezeigt wird: die eigene, sonst die nächstgelegene mit Text. */
@@ -532,7 +533,7 @@ function draw() {
   g2.setTransform(d, 0, 0, d, 0, 0); g2.clearRect(0, 0, w, h);
   const style = getComputedStyle(document.body), fg = style.color, line = style.getPropertyValue('--line'), accent = style.getPropertyValue('--accent');
   const now = playing ? positionAt(ctx.currentTime - outputDelay()) : position;
-  const x0 = w * 0.35, x = p => x0 + (p - now) * scale;
+  const x0 = w * playhead, x = p => x0 + (p - now) * scale;
   view = { x0, now };
   const lv = lyricVoice(), top = 22, bottom = lv != null ? 22 : 0, rollH = h - top - bottom;
   const row = rollH / (pitchHi - pitchLo), y = m => top + rollH - (m - pitchLo) * row;
@@ -639,7 +640,8 @@ canvas.onpointerdown = e => {
   }
   const px = e.offsetX, near = t => Math.abs(px - (view.x0 + (t - view.now) * scale)) < 24;
   if (loop && e.offsetY < 60 && (near(loop.a) || near(loop.b))) drag = { handle: near(loop.a) && (!near(loop.b) || Math.abs(px - (view.x0 + (loop.a - view.now) * scale)) < Math.abs(px - (view.x0 + (loop.b - view.now) * scale))) ? 'a' : 'b' };
-  else drag = { x: e.clientX, y: e.clientY, position, lo: pitchLo, hi: pitchHi };
+  else if (Math.abs(px - view.x0) < 24) drag = { line: true, x: e.clientX, playhead };
+  else drag = { x: e.clientX, y: e.clientY, lo: pitchLo, hi: pitchHi };
 };
 canvas.onpointermove = e => {
   if (!pointers.has(e.pointerId)) return;
@@ -657,16 +659,20 @@ canvas.onpointermove = e => {
     if (drag.handle === 'a' && t < loop.b - minBar) loop.a = t;
     if (drag.handle === 'b' && t > loop.a + minBar) loop.b = t;
     drag.moved = true;
+  } else if (drag.line) {
+    playhead = Math.min(0.95, Math.max(0.05, drag.playhead + (e.clientX - drag.x) / canvas.clientWidth));
   } else {
-    // Senkrecht: Tonhöhe verschieben; waagrecht (angehalten): im Stück spulen
+    // Senkrecht: Tonhöhe verschieben; waagrecht: spulen (läuft die Wiedergabe, hält sie dafür an)
     setPitchView((drag.lo + drag.hi) / 2 + (e.clientY - drag.y) / view.row, drag.hi - drag.lo);
-    if (!playing) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
+    if (drag.position == null && Math.abs(e.clientX - drag.x) > 4) { drag.resume = !!playing; pause(); drag.position = position; drag.x = e.clientX; }
+    if (drag.position != null) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
   }
 };
 canvas.onpointerup = canvas.onpointercancel = e => {
   pointers.delete(e.pointerId);
   if (pointers.size < 2) pinch = null;
   if (drag?.handle && drag.moved && playing) guarded(restart)();
+  if (drag?.resume) guarded(() => play(position, { countIn: false }))();
   drag = null;
 };
 
@@ -699,8 +705,10 @@ $('barBack').onclick = guarded(() => {
   return jump(now - bar.time < 1 * ($('tempo').value / 100) && k > 0 ? score.bars[k - 1].time : bar.time);
 });
 let seeking = false;
-$('seek').oninput = () => { seeking = true; if (!playing) position = +$('seek').value; };
-$('seek').onchange = guarded(() => { seeking = false; return jump(+$('seek').value); });
+// Zeitleiste: beim Ziehen anhalten und mitlaufen lassen, beim Loslassen dort weiterspielen
+let seekResume = false;
+$('seek').oninput = () => { if (!seeking) { seeking = true; seekResume = !!playing; pause(); } position = +$('seek').value; };
+$('seek').onchange = guarded(() => { seeking = false; position = +$('seek').value; if (seekResume) { seekResume = false; return play(position, { countIn: false }); } });
 $('loop').onclick = guarded(() => {
   if (loop) loop = null;
   else {
