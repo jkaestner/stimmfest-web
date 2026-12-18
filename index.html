@@ -21,10 +21,13 @@ button:disabled { opacity:.45 }
 .file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
 label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
 label.check { display:flex; gap:8px; align-items:center; min-height:44px }
-canvas { display:block; width:100%; height:300px; border:1px solid var(--line); border-radius:10px; touch-action:none }
+canvas { display:block; width:100%; height:max(300px, 45vh); border:1px solid var(--line); border-radius:10px; touch-action:none }
 button.on { background:var(--accent); border-color:var(--accent); color:#fff }
 #seek { width:100%; margin:4px 0 8px } #barText, #stats { font-variant-numeric:tabular-nums } #stats { color:var(--dim); min-height:1.4em }
 p.hint { font-size:13px }
+.rollbox { position:relative }
+button.zoom { position:absolute; left:4px; min-height:0; width:28px; height:28px; padding:0; border-radius:50%; font-size:14px; line-height:1; opacity:.9 }
+button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 #live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
@@ -48,10 +51,14 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
   <span id="barText"></span>
 </div>
 <input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="Stelle im Stück">
-<canvas id="roll"></canvas>
+<div class="rollbox">
+  <canvas id="roll"></canvas>
+  <button id="fitOwn" class="zoom top" aria-label="Tonhöhe auf eigene Stimme zoomen" title="Tonhöhe auf eigene Stimme zoomen">↕</button>
+  <button id="fitRange" class="zoom bottom" aria-label="Tonhöhe auf eigenen Stimmumfang zoomen" title="Tonhöhe auf eigenen Stimmumfang zoomen">👤</button>
+</div>
 <div id="live"></div>
 <div id="stats"></div>
-<p class="hint">Schleife: Die Griffe oben an ihren Grenzen ziehen. Zoom: mit zwei Fingern auf der Pianorolle.</p>
+<p class="hint">Pianorolle: senkrecht wischen verschiebt die Tonhöhe, angehalten waagrecht spulen. Zwei Finger waagrecht auseinander zoomen die Zeit, senkrecht die Tonhöhe. ↕ zeigt die eigene Stimme, 👤 deinen Stimmumfang. Schleife: die Griffe oben an ihren Grenzen ziehen.</p>
 <div class="row">
   <label>Eigene Stimme <select id="voice"></select></label>
   <label class="range"><input id="ownVol" type="range" min="0" max="100" value="100" aria-label="Lautstärke eigene Stimme"></label>
@@ -67,8 +74,8 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
   <label class="check"><input id="countIn" type="checkbox"> Einzähler</label>
 </div>
 <div class="row">
-  <label class="range">Zoom Zeit <input id="zoomTime" type="range" min="20" max="400" value="80"></label>
-  <label class="range">Zoom Tonhöhe <input id="zoomPitch" type="range" min="300" max="1200" value="300"></label>
+  <label>Mein Stimmumfang <select id="rangeLow"></select></label>
+  <label>bis <select id="rangeHigh"></select></label>
 </div>
 <div class="row">
   <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>

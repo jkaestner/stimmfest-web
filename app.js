@@ -498,6 +498,24 @@ async function measureEcho() {
 // ---------- Pianorolle ----------
 const canvas = $('roll'), g2 = canvas.getContext('2d');
 let scale = 80;   // Punkte je Sekunde
+// Sichtbarer Tonhöhenbereich (MIDI, Unter- und Oberkante); Standard: eingestellter Stimmumfang
+let pitchLo = 38.5, pitchHi = 66.5;
+const voiceRange = () => { const a = +$('rangeLow').value, b = +$('rangeHigh').value; return [Math.min(a, b), Math.max(a, b)]; };
+function fitPitch(lo, hi) {
+  const mid = (lo + hi) / 2, span = Math.max(4, hi - lo);
+  pitchLo = mid - span / 2; pitchHi = mid + span / 2;
+}
+function fitVoiceRange() { const [a, b] = voiceRange(); fitPitch(a - 1.5, b + 1.5); }
+function fitOwnVoice() {
+  const m = score.voices[own].notes.filter(n => !n.clap).map(n => n.midi);
+  if (m.length) fitPitch(Math.min(...m) - 1.5, Math.max(...m) + 1.5);
+}
+/** Tonhöhenbereich um `center` auf `span` Halbtöne setzen, in sinnvollen Grenzen. */
+function setPitchView(center, span) {
+  span = Math.min(60, Math.max(4, span));
+  center = Math.min(108 - span / 2, Math.max(21 + span / 2, center));
+  pitchLo = center - span / 2; pitchHi = center + span / 2;
+}
 let view = null;  // zuletzt gezeichnet: { x0, now }
 const shown = {};
 function setText(id, text) { if (shown[id] !== text) $(id).textContent = shown[id] = text; }
@@ -517,12 +535,9 @@ function draw() {
   const x0 = w * 0.35, x = p => x0 + (p - now) * scale;
   view = { x0, now };
   const lv = lyricVoice(), top = 22, bottom = lv != null ? 22 : 0, rollH = h - top - bottom;
-  let lo = Infinity, hi = -Infinity;
-  for (const n of score.voices[own].notes) if (!n.clap) { lo = Math.min(lo, n.midi - 5); hi = Math.max(hi, n.midi + 8); }
-  if (lo === Infinity) { lo = 48; hi = 72; }
-  // Angehalten: auch Ausreißer der Kurve zeigen
-  if (!playing) for (const p of curve) if (p.midi != null) { lo = Math.min(lo, Math.max(31, Math.floor(p.midi) - 1)); hi = Math.max(hi, Math.min(86, Math.ceil(p.midi) + 1)); }
-  const row = rollH / (hi - lo + 1), y = m => top + rollH - (m - lo + 0.5) * row;
+  const row = rollH / (pitchHi - pitchLo), y = m => top + rollH - (m - pitchLo) * row;
+  const lo = Math.ceil(pitchLo), hi = Math.floor(pitchHi);
+  view.row = row; view.rollH = rollH;
   g2.font = '12px system-ui'; g2.textBaseline = 'middle';
   // Schleife
   if (loop) {
@@ -604,22 +619,24 @@ function snapToBar(t) {
 }
 canvas.onpointerdown = e => {
   if (busy || !view) return;
-  pointers.set(e.pointerId, e); canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, e); try { canvas.setPointerCapture(e.pointerId); } catch {}
   if (pointers.size === 2) {
     const [p, q] = [...pointers.values()];
-    pinch = { d: Math.hypot(p.clientX - q.clientX, p.clientY - q.clientY), scale }; drag = null; return;
+    pinch = { dx: Math.abs(p.clientX - q.clientX), dy: Math.abs(p.clientY - q.clientY), scale, lo: pitchLo, hi: pitchHi }; drag = null; return;
   }
   const px = e.offsetX, near = t => Math.abs(px - (view.x0 + (t - view.now) * scale)) < 24;
   if (loop && e.offsetY < 60 && (near(loop.a) || near(loop.b))) drag = { handle: near(loop.a) && (!near(loop.b) || Math.abs(px - (view.x0 + (loop.a - view.now) * scale)) < Math.abs(px - (view.x0 + (loop.b - view.now) * scale))) ? 'a' : 'b' };
-  else if (!playing) drag = { x: e.clientX, position };
+  else drag = { x: e.clientX, y: e.clientY, position, lo: pitchLo, hi: pitchHi };
 };
 canvas.onpointermove = e => {
   if (!pointers.has(e.pointerId)) return;
   pointers.set(e.pointerId, e);
   if (pinch && pointers.size === 2) {
-    const [p, q] = [...pointers.values()];
-    scale = Math.min(400, Math.max(20, pinch.scale * Math.hypot(p.clientX - q.clientX, p.clientY - q.clientY) / Math.max(20, pinch.d)));
-    $('zoomTime').value = scale; return;
+    // Waagrechter Fingerabstand zoomt die Zeit, senkrechter die Tonhöhe (wie in der App, unter 40 Punkten nicht)
+    const [p, q] = [...pointers.values()], dx = Math.abs(p.clientX - q.clientX), dy = Math.abs(p.clientY - q.clientY);
+    if (pinch.dx >= 40) scale = Math.min(400, Math.max(20, pinch.scale * Math.max(dx, 1) / pinch.dx));
+    if (pinch.dy >= 40) setPitchView((pinch.lo + pinch.hi) / 2, (pinch.hi - pinch.lo) * pinch.dy / Math.max(dy, 1));
+    return;
   }
   if (!drag) return;
   if (drag.handle) {
@@ -627,7 +644,11 @@ canvas.onpointermove = e => {
     if (drag.handle === 'a' && t < loop.b - minBar) loop.a = t;
     if (drag.handle === 'b' && t > loop.a + minBar) loop.b = t;
     drag.moved = true;
-  } else position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
+  } else {
+    // Senkrecht: Tonhöhe verschieben; waagrecht (angehalten): im Stück spulen
+    setPitchView((drag.lo + drag.hi) / 2 + (e.clientY - drag.y) / view.row, drag.hi - drag.lo);
+    if (!playing) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
+  }
 };
 canvas.onpointerup = canvas.onpointercancel = e => {
   pointers.delete(e.pointerId);
@@ -643,6 +664,7 @@ function savePiece() { try { localStorage.setItem(pieceKey(), JSON.stringify({ v
 function show(s) {
   pause(); score = s; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
   s.clicks = s.bars.flatMap(b => b.clicks);
+  if ($('rangeLow').options.length) fitVoiceRange();
   let saved = {}; try { saved = JSON.parse(localStorage.getItem(pieceKey())) ?? {}; } catch {}
   const v = s.voices.findIndex(x => x.label === saved.voice);
   own = v >= 0 ? v : s.suggested;
@@ -676,7 +698,7 @@ $('loop').onclick = guarded(() => {
   $('loop').classList.toggle('on', !!loop);
   return restart();
 });
-$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; ratings.clear(); savePiece(); return restart(); });
+$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; ratings.clear(); savePiece(); fitVoiceRange(); return restart(); });
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = guarded(() => { savePiece(); return restart(); });
 for (const id of ['ownVol', 'others', 'ownMute', 'othersMute']) $(id).oninput = levels;
@@ -687,8 +709,15 @@ for (const id of ['metronome', 'countIn']) {
 $('ec').onchange = guarded(() => { if (stream) return startMic(); });
 $('input').onchange = guarded(() => { if (stream) return startMic(); });
 $('extra').oninput = () => { $('extraText').textContent = `${$('extra').value} ms`; };
-$('zoomTime').oninput = () => { scale = +$('zoomTime').value; };
-$('zoomPitch').oninput = () => { canvas.style.height = `${$('zoomPitch').value}px`; };
+$('fitOwn').onclick = () => fitOwnVoice();
+$('fitRange').onclick = () => fitVoiceRange();
+for (const id of ['rangeLow', 'rangeHigh']) {
+  const keep = { rangeLow: 40, rangeHigh: 65 }[id];   // wie in der App: E2–F4
+  $(id).replaceChildren(...Array.from({ length: 61 }, (_, i) => new Option(noteName(i + 28), i + 28)));
+  $(id).value = localStorage.getItem(`stimmfest.${id}`) ?? keep;
+  $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).value); } catch {} fitVoiceRange(); };
+}
+fitVoiceRange();
 $('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
 $('file').onchange = guarded(async () => {
@@ -762,4 +791,4 @@ show(demoScore());
 })().catch(e => { log(`Gespeicherte Stücke nicht lesbar: ${e.message}`); fillLibrary().catch(() => {}); });
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
-export const debug = { get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
+export const debug = { get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
