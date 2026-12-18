@@ -539,6 +539,13 @@ function draw() {
   const lo = Math.ceil(pitchLo), hi = Math.floor(pitchHi);
   view.row = row; view.rollH = rollH;
   g2.font = '12px system-ui'; g2.textBaseline = 'middle';
+  // Zeilen wie Klaviertasten: schwarze Tasten leicht schattiert, unter jedem C eine Oktavlinie
+  const BLACK = [1, 3, 6, 8, 10];
+  for (let m = lo; m <= hi; m++) {
+    if (BLACK.includes(((m % 12) + 12) % 12)) { g2.fillStyle = fg; g2.globalAlpha = 0.07; g2.fillRect(0, y(m) - row / 2, w, row); }
+    if (m % 12 === 0) { g2.fillStyle = fg; g2.globalAlpha = 0.35; g2.fillRect(0, Math.round(y(m) + row / 2), w, 1); }
+  }
+  g2.globalAlpha = 1;
   // Schleife
   if (loop) {
     g2.fillStyle = accent; g2.globalAlpha = 0.12; g2.fillRect(x(loop.a), 0, (loop.b - loop.a) * scale, h);
@@ -588,7 +595,13 @@ function draw() {
     if (a.midi == null || b.midi == null || b.position - a.position > 0.1 || b.position < a.position || x(b.position) < 0 || x(a.position) > w) continue;
     g2.strokeStyle = color(b.cents); g2.beginPath(); g2.moveTo(x(a.position), y(a.midi)); g2.lineTo(x(b.position), y(b.midi)); g2.stroke();
   }
-  g2.fillStyle = fg; for (let m = lo; m <= hi; m++) if (row >= 13 || m % 12 === 0) g2.fillText(noteName(m), 4, y(m));
+  // Notennamen am Rand: nur Stammtöne, etwa 6–8 über die Höhe, fest an den Tasten verankert (springt beim Verschieben nicht)
+  const STEP = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6], white = m => !BLACK.includes(m % 12), whiteIndex = m => Math.floor(m / 12) * 7 + STEP[m % 12];
+  const naturals = []; for (let m = lo; m <= hi; m++) if (white(m) && y(m) > top + 40 && y(m) < top + rollH - 36) naturals.push(m);
+  const every = Math.max(1, Math.ceil(naturals.length / 7));
+  g2.font = '11px system-ui'; g2.fillStyle = fg; g2.globalAlpha = 0.75;
+  for (const m of naturals) if (whiteIndex(m) % every === 0) g2.fillText(noteName(m), 4, y(m));
+  g2.globalAlpha = 1; g2.font = '12px system-ui';
   // Übersicht über das ganze Stück: Bewertungen und aktuelle Stelle
   if (ratings.size) {
     for (const [n, r] of ratings) { g2.fillStyle = RATING_COLOR[r.rating]; g2.fillRect(n.start / score.duration * w, 0, Math.max(1.5, (n.end - n.start) / score.duration * w), 4); }
