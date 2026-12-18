@@ -21,7 +21,10 @@ button:disabled { opacity:.45 }
 .file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
 label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
 label.check { display:flex; gap:8px; align-items:center; min-height:44px }
-canvas { display:block; width:100%; height:300px; border:1px solid var(--line); border-radius:10px; touch-action:pan-y }
+canvas { display:block; width:100%; height:300px; border:1px solid var(--line); border-radius:10px; touch-action:none }
+button.on { background:var(--accent); border-color:var(--accent); color:#fff }
+#seek { width:100%; margin:4px 0 8px } #barText, #stats { font-variant-numeric:tabular-nums } #stats { color:var(--dim); min-height:1.4em }
+p.hint { font-size:13px }
 #live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
@@ -39,18 +42,33 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
 <div id="title"></div>
 <div class="row">
   <button id="play" class="main">Start</button>
+  <button id="barBack" aria-label="Takt zurück">◀︎ Takt</button>
   <button id="rewind">Zum Anfang</button>
-  <label>Eigene Stimme <select id="voice"></select></label>
+  <button id="loop">Schleife</button>
+  <span id="barText"></span>
 </div>
+<input id="seek" type="range" min="0" max="1" step="0.05" value="0" aria-label="Stelle im Stück">
 <canvas id="roll"></canvas>
 <div id="live"></div>
+<div id="stats"></div>
+<p class="hint">Schleife: Die Griffe oben an ihren Grenzen ziehen. Zoom: mit zwei Fingern auf der Pianorolle.</p>
 <div class="row">
-  <label class="range">Zoom Zeit <input id="zoomTime" type="range" min="20" max="400" value="80"></label>
-  <label class="range">Zoom Tonhöhe <input id="zoomPitch" type="range" min="300" max="1200" value="300"></label>
+  <label>Eigene Stimme <select id="voice"></select></label>
+  <label class="range"><input id="ownVol" type="range" min="0" max="100" value="100" aria-label="Lautstärke eigene Stimme"></label>
+  <label class="check"><input id="ownMute" type="checkbox"> stumm</label>
+</div>
+<div class="row">
+  <label class="range">Andere <input id="others" type="range" min="0" max="100" value="35"></label>
+  <label class="check"><input id="othersMute" type="checkbox"> stumm</label>
 </div>
 <div class="row">
   <label class="range">Tempo <input id="tempo" type="range" min="50" max="125" value="100"><span id="tempoText">100 %</span></label>
-  <label class="range">Andere Stimmen <input id="others" type="range" min="0" max="100" value="35"></label>
+  <label class="check"><input id="metronome" type="checkbox"> Metronom</label>
+  <label class="check"><input id="countIn" type="checkbox"> Einzähler</label>
+</div>
+<div class="row">
+  <label class="range">Zoom Zeit <input id="zoomTime" type="range" min="20" max="400" value="80"></label>
+  <label class="range">Zoom Tonhöhe <input id="zoomPitch" type="range" min="300" max="1200" value="300"></label>
 </div>
 <div class="row">
   <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>

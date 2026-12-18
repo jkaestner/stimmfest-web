@@ -7,9 +7,15 @@ const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
 const toMidi = f => 69 + 12 * Math.log2(f / 440);
 
-let score, own = 0, ctx, bus, out, callSink, callPlayer, wave, stream, source, capture, worker;
-let playing = null;            // { at: AudioContext-Zeit, from: Stelle im Stück, rate }
-let position = 0, next = [], timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
+let score, own = 0, ctx, bus, mixOwn, mixOthers, mixClick, out, callSink, callPlayer, wave, stream, source, capture, worker;
+let clickSounds, clapSound;
+// Wiedergabe in Abschnitten („Durchgängen“): ohne Schleife einer bis zum Ende, mit Schleife je Durchgang einer.
+// playing = { rate, from, loop, segs: [{ at: AudioContext-Zeit, from, to: Stelle im Stück, … }] }
+let playing = null;
+let position = 0, timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
+let loop = null;               // { a, b } in Sekunden, auf Taktgrenzen
+const ratings = new Map();     // Note der eigenen Stimme → { rating: 'good'|'close'|'off'|'none', cents }
+let lastSeg = null;
 const roundTrip = {};          // gemessene Gesamtverzögerung je Modus, Sekunden
 const listeners = new Set();
 
@@ -37,7 +43,33 @@ async function ensureAudio() {
     ctx.onstatechange = () => log(`Audio-Zustand: ${ctx.state}`);
   }
   if (ctx.state !== 'running') await ctx.resume();
+  if (!clickSounds) makeSounds();
   await (pianoReady ??= loadPiano());
+}
+
+/** Metronom-Klopfton (Holzblock-artig, betont/unbetont) und Klatschen, berechnet statt geladen. */
+function makeSounds() {
+  const make = (seconds, f) => {
+    const n = Math.round(ctx.sampleRate * seconds), b = ctx.createBuffer(1, n, ctx.sampleRate), x = b.getChannelData(0);
+    for (let i = 0; i < n; i++) x[i] = f(i / ctx.sampleRate);
+    return b;
+  };
+  clickSounds = [1100, 1600].map(f0 => make(0.08, t => (Math.sin(2 * Math.PI * f0 * t) + 0.4 * Math.sin(2 * Math.PI * 2.7 * f0 * t) * Math.exp(-t / 0.004)) * Math.exp(-t / 0.015) * Math.min(1, t / 0.0005)));
+  let seed = 12345;
+  const noise = () => (seed = (seed * 16807) % 2147483647) / 1073741823.5 - 1;
+  // Mehrere kurze Stöße, dann Nachhall: klingt nach Händeklatschen
+  clapSound = make(0.25, t => noise() * (t < 0.03 ? Math.exp(-(t % 0.01) / 0.002) : 0.8 * Math.exp(-(t - 0.03) / 0.05)));
+}
+function click(at, strong) {
+  if (at < ctx.currentTime - 0.01) return;
+  const b = ctx.createBufferSource(); b.buffer = clickSounds[strong ? 1 : 0];
+  b.connect(mixClick); b.start(Math.max(at, ctx.currentTime));
+}
+function clap(at, dest) {
+  const b = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+  b.buffer = clapSound; f.type = 'bandpass'; f.frequency.value = 1400; f.Q.value = 0.8; g.gain.value = 1.6;
+  b.connect(f).connect(g).connect(dest); b.start(at);
+  b.onended = () => g.disconnect();
 }
 
 // Klaviertöne (FluidR3, MIT-Lizenz), benannt nach der MIDI-Nummer; dazwischen wird umgestimmt
@@ -135,16 +167,47 @@ const extraDelay = () => $('extra').value / 1000;   // Bluetooth-Kopfhörer: mel
 const outputDelay = () => (ctx?.outputLatency || ctx?.baseLatency || 0) + extraDelay();
 const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
 const totalDelay = () => (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
-const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
+const segEnd = s => s.at + (s.to - s.from) / playing.rate;
+/** Abschnitt zur Wiedergabe-Zeit t; vor seinem Anfang (Einzähler, Pause der Schleife) schon der nächste. */
+const segAt = t => playing.segs.find(s => t < segEnd(s)) ?? playing.segs.at(-1);
+const positionAt = t => { if (!playing) return position; const s = segAt(t); return s.from + (t - s.at) * playing.rate; };
+const first = (list, test) => { const i = list.findIndex(test); return i < 0 ? list.length : i; };
+const barAt = p => score.bars.findLast(b => b.time <= p + 1e-6) ?? score.bars[0];
+/** Ein voller Takt zum Einzählen vor p (bei Auftakt der folgende volle Takt): Länge und Schläge. */
+function countBar(p) {
+  let bar = barAt(p);
+  const k = score.bars.indexOf(bar), next = score.bars[k + 1];
+  if (next && bar.end - bar.time < 0.95 * (next.end - next.time)) bar = next;
+  const length = bar.end - bar.time, n = Math.max(1, bar.clicks.length);
+  return { length, clicks: Array.from({ length: n }, (_, i) => ({ t: i * length / n, strong: i === 0 })) };
+}
+function leadClicks(at, lead) { for (const c of lead.clicks) click(at - (lead.length - c.t) / playing.rate, c.strong); }
+function addSeg(at, from, to) {
+  const s = { at, from, to, index: playing.segs.length, done: false,
+    next: score.voices.map(v => first(v.notes, n => n.end > from + 0.02)),
+    click: first(score.clicks, c => c.time >= from - 1e-3),
+    rateIdx: first(score.voices[own].notes, n => n.start >= from - 0.01) };
+  playing.segs.push(s);
+  return s;
+}
+/** Lautstärken aus dem Mischpult, wirken sofort. */
+function levels() {
+  if (!bus) return;
+  const o = $('ownMute').checked ? 0 : $('ownVol').value / 100, a = $('othersMute').checked ? 0 : $('others').value / 100;
+  const set = (g, v) => g.gain.setTargetAtTime(v, ctx.currentTime, 0.02);
+  // Reserve gegen Übersteuern, wenn mehrere Stimmen zugleich anschlagen
+  set(bus, Math.min(0.7, 1.5 / Math.max(0.01, o + (score.voices.length - 1) * a)));
+  set(mixOwn, o); set(mixOthers, a);
+}
 
 let starting = false;
-async function play(from = position) {
+async function play(from = position, { countIn = $('countIn').checked } = {}) {
   // Erster Start lädt die Klaviertöne (am iPhone etwa 1 s): währenddessen sperren, sonst liefen bei
   // erneutem Tippen zwei Wiedergaben gegeneinander versetzt
   if (starting || playing) return;
   starting = true; $('play').disabled = true;
   const t0 = performance.now();
-  if (!piano) $('live').textContent = 'Klavierklang wird geladen …';
+  if (!piano) setText('live', 'Klavierklang wird geladen …');
   try { await ensureAudio(); await route(); } finally { starting = false; $('play').disabled = false; }
   const waited = performance.now() - t0;
   log(`Start bei ${from.toFixed(1)} s${waited > 300 ? ` nach ${(waited / 1000).toFixed(1)} s Laden` : ''}: Mikrofon ${stream ? `an, Echounterdrückung ${$('ec').checked ? 'an' : 'aus'}` : 'aus'}, Ausgleich ${$('extra').value} ms, outputLatency ${ms(ctx.outputLatency)}, ${ctx.sampleRate} Hz`);
@@ -155,50 +218,105 @@ async function play(from = position) {
     if (Math.abs(audio - wall) > 0.1) log(`Audio-Uhr: ${audio.toFixed(2)} s in ${wall.toFixed(2)} s (${ctx.state})`);
   }, 2000);
   if (from >= score.duration - 0.05) from = 0;
-  // Reserve gegen Übersteuern, wenn mehrere Stimmen zugleich anschlagen
-  bus = ctx.createGain(); bus.gain.value = Math.min(0.7, 1.5 / (1 + (score.voices.length - 1) * $('others').value / 100));
+  if (loop && (from < loop.a - 1e-3 || from >= loop.b - 0.05)) from = loop.a;
+  bus = ctx.createGain(); mixOwn = ctx.createGain(); mixOthers = ctx.createGain(); mixClick = ctx.createGain();
+  mixClick.gain.value = 0.5;
+  for (const g of [mixOwn, mixOthers, mixClick]) g.connect(bus);
   bus.connect(out);
-  playing = { at: ctx.currentTime + 0.15, from, rate: $('tempo').value / 100 };
-  next = score.voices.map(v => v.notes.findIndex(n => n.end > from + 0.02));
+  const rate = $('tempo').value / 100, lead = countIn ? countBar(from) : null;
+  playing = { rate, from, loop: loop && { ...loop }, segs: [] };
+  levels();
+  const at = ctx.currentTime + 0.15 + (lead ? lead.length / rate : 0);
+  addSeg(at, from, playing.loop ? playing.loop.b : score.duration);
+  if (lead) leadClicks(at, lead);
   curve = curve.filter(p => p.position < from);
+  for (const n of [...ratings.keys()]) if (n.start >= from - 0.01) ratings.delete(n);
+  lastSeg = null;
   schedule();
   timer = setInterval(schedule, 250);
   $('play').textContent = 'Pause';
 }
 function schedule() {
-  const horizon = positionAt(ctx.currentTime + 2);
-  score.voices.forEach((voice, v) => {
-    while (next[v] >= 0 && next[v] < voice.notes.length && voice.notes[next[v]].start < horizon) {
-      const n = voice.notes[next[v]++];
-      const at = playing.at + (Math.max(n.start, playing.from) - playing.from) / playing.rate;
-      const end = playing.at + (n.end - playing.from) / playing.rate;
-      const volume = v === own ? 0.22 : 0.22 * $('others').value / 100;
-      if (volume > 0) tone(n.midi, Math.max(at, ctx.currentTime), end, volume);
+  const now = ctx.currentTime, rate = playing.rate, L = playing.loop;
+  // Schleife: nächsten Durchgang anhängen, davor ein Takt Pause (mit Einzähler oder Metronom geklopft)
+  while (L) {
+    const end = segEnd(playing.segs.at(-1));
+    if (end > now + 3) break;
+    const gap = countBar(L.a), at = end + gap.length / rate;
+    addSeg(at, L.a, L.b);
+    if ($('countIn').checked || $('metronome').checked) leadClicks(at, gap);
+  }
+  for (const s of playing.segs) {
+    if (s.done || s.at > now + 2) continue;
+    const until = Math.min(s.to, s.from + (now + 2 - s.at) * rate);
+    score.voices.forEach((voice, v) => {
+      while (s.next[v] < voice.notes.length && voice.notes[s.next[v]].start < until) {
+        const n = voice.notes[s.next[v]++];
+        const at = s.at + (Math.max(n.start, s.from) - s.from) / rate, end = s.at + (Math.min(n.end, s.to) - s.from) / rate;
+        tone(n, Math.max(at, now), end, v === own ? mixOwn : mixOthers);
+      }
+    });
+    while (s.click < score.clicks.length && score.clicks[s.click].time < until) {
+      const c = score.clicks[s.click++];
+      if ($('metronome').checked && c.time < s.to - 1e-3) click(s.at + (c.time - s.from) / rate, c.strong);
     }
-  });
-  if (positionAt(ctx.currentTime - outputDelay()) > score.duration) { pause(); position = 0; }
+    s.done = until >= s.to - 1e-6;
+  }
+  const heard = now - totalDelay();
+  for (const s of playing.segs) rateUpTo(s, s.from + (heard - s.at) * rate);
+  if (playing.segs.length > 4) playing.segs.splice(0, playing.segs.length - 4);
+  if (!L && positionAt(now - outputDelay()) > score.duration) { pause(); position = 0; }
 }
-function tone(midi, at, end, volume) {
+
+// ---------- Bewertung je Note (wie in der App: ±30 Cent gut, ±60 knapp, 60 % der Messungen) ----------
+function rateUpTo(s, p) {
+  const notes = score.voices[own].notes;
+  while (s.rateIdx < notes.length && notes[s.rateIdx].start < s.to - 0.01 && Math.min(notes[s.rateIdx].end, s.to) <= p - 0.05) {
+    const n = notes[s.rateIdx++];
+    if (n.clap) continue;
+    const r = evaluate(n, s);
+    if (r) ratings.set(n, r);
+  }
+}
+function evaluate(n, s) {
+  // Einschwingen am Notenanfang nicht bewerten
+  const from = n.start + Math.min(0.2 * (n.end - n.start), 0.5), to = Math.min(n.end, s.to);
+  const points = curve.filter(p => p.seg === s.index && p.position >= from && p.position <= to);
+  if (!points.length) return null;
+  const voiced = points.filter(p => p.midi != null);
+  if (voiced.length < 0.3 * points.length) return { rating: 'none', cents: 0 };
+  const d = voiced.map(p => (p.midi - n.midi) * 100);
+  const good = d.filter(c => Math.abs(c) <= 30).length, close = d.filter(c => Math.abs(c) <= 60).length;
+  return { rating: good >= 0.6 * d.length ? 'good' : close >= 0.6 * d.length ? 'close' : 'off', cents: median(d) };
+}
+const RATING_COLOR = { good: '#28a745', close: '#ff9500', off: '#e02020', none: '#8e8e93' };
+
+function tone(n, at, end, dest) {
+  if (n.clap) return clap(at, dest);
+  const midi = n.midi;
   if (end - at < 0.03) return;
   const g = ctx.createGain();
   if (piano) {
-    const s = piano.find(p => p.root >= midi) ?? piano.at(-1), b = ctx.createBufferSource(), level = volume * 3;
+    const s = piano.find(p => p.root >= midi) ?? piano.at(-1), b = ctx.createBufferSource(), level = 0.66;
     b.buffer = s.buffer; b.playbackRate.value = 2 ** ((midi - s.root) / 12);
     g.gain.setValueAtTime(level, at); g.gain.setValueAtTime(level, Math.max(at, end - 0.02)); g.gain.linearRampToValueAtTime(0, end + 0.08);
-    b.connect(g).connect(bus); b.start(at, s.skip); b.stop(end + 0.09);
+    b.connect(g).connect(dest); b.start(at, s.skip); b.stop(end + 0.09);
     b.onended = () => g.disconnect();
     return;
   }
-  const o = ctx.createOscillator();
+  const o = ctx.createOscillator(), volume = 0.22;
   o.setPeriodicWave(wave); o.frequency.value = 440 * 2 ** ((midi - 69) / 12);
   g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(volume, at + 0.015);
   g.gain.setValueAtTime(volume, Math.max(at + 0.015, end - 0.05)); g.gain.linearRampToValueAtTime(0, end);
-  o.connect(g).connect(bus); o.start(at); o.stop(end + 0.01);
+  o.connect(g).connect(dest); o.start(at); o.stop(end + 0.01);
   o.onended = () => g.disconnect();
 }
 function pause() {
   if (!playing) return;
-  position = Math.min(score.duration, Math.max(0, positionAt(ctx.currentTime - outputDelay())));
+  const t = ctx.currentTime - outputDelay(), s = segAt(t);
+  // In Einzähler oder Pause der Schleife: an den Anfang des Abschnitts
+  position = Math.min(score.duration, Math.max(0, s.from, s.from + (t - s.at) * playing.rate));
+  if (loop && position >= loop.b - 0.05) position = loop.a;
   clearInterval(timer); playing = null;
   const old = bus; old.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => old.disconnect(), 100);
   $('play').textContent = 'Start';
@@ -274,24 +392,35 @@ function onFrame(f) {
   if (!stream) return;
   lastFrame = f;
   if (!playing || busy) return;
-  const p = positionAt(f.time - totalDelay());
-  if (p < playing.from) return;
+  const t = f.time - totalDelay(), s = segAt(t), p = s.from + (t - s.at) * playing.rate;
+  if (p < s.from || p > s.to) return;
+  if (s.index !== lastSeg) {
+    // Neuer Durchgang der Schleife: alten fertig bewerten, dann dessen Kurve und Bewertungen verwerfen
+    const prev = playing.segs.find(x => x.index === lastSeg);
+    if (prev) {
+      rateUpTo(prev, Infinity);
+      curve = curve.filter(q => q.position < s.from || q.position > s.to);
+      for (const n of [...ratings.keys()]) if (n.start >= s.from - 0.01 && n.start < s.to) ratings.delete(n);
+    }
+    lastSeg = s.index;
+  }
   const midi = f.frequency ? toMidi(f.frequency) : null;
   const target = noteAt(own, p);
-  curve.push({ position: p, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null,
+  curve.push({ position: p, seg: s.index, midi, cents: midi != null && target ? 100 * (midi - target.midi) : null,
     rate: playing.rate, level: f.level, silent: f.silent, target: !!target });
   fresh = true;
 }
 
 // ---------- Messungen ----------
+const LOCKED = ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'file', 'library'];
 async function measure(f) {
   if (busy) return;
   pause(); busy = true;
   const before = $('ec').checked, hadMic = !!stream;
-  for (const id of ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = true;
+  for (const id of LOCKED) $(id).disabled = true;
   try { await f(); } finally {
-    pause(); rawTap = null; busy = false; $('ec').checked = before; $('live').textContent = '';
-    for (const id of ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'voice', 'file']) $(id).disabled = false;
+    pause(); rawTap = null; busy = false; $('ec').checked = before; setText('live', '');
+    for (const id of LOCKED) $(id).disabled = false;
     if (hadMic) await startMic(); else { stopMic(); await route(); }
   }
 }
@@ -319,7 +448,7 @@ export function findChirp(x, chirp) {
 async function measureLatency() {
   for (const ec of [false, true]) {
     $('ec').checked = ec;
-    $('live').textContent = `Verzögerung wird gemessen (${modeKey()} Echounterdrückung) …`;
+    setText('live', `Verzögerung wird gemessen (${modeKey()} Echounterdrückung) …`);
     await startMic(); await sleep(800);
     const chirp = makeChirp(ctx.sampleRate), audio = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
     audio.copyToChannel(chirp, 0);
@@ -356,10 +485,10 @@ async function measureEcho() {
   };
   for (const ec of [false, true]) {
     $('ec').checked = ec;
-    $('live').textContent = `Echo wird gemessen (${modeKey()} Echounterdrückung), bitte nicht singen …`;
+    setText('live', `Echo wird gemessen (${modeKey()} Echounterdrückung), bitte nicht singen …`);
     await startMic(); await sleep(800);
     const quiet = await collect(1.5);
-    await play(0); await sleep(1500);           // Einschwingen der Unterdrückung abwarten
+    await play(0, { countIn: false }); await sleep(1500);           // Einschwingen der Unterdrückung abwarten
     const loud = await collect(5);
     pause(); position = 0;
     log(`Echo ${modeKey()} Echounterdrückung: Ruhe ${quiet.dB.toFixed(0)} dB, Wiedergabe ${loud.dB.toFixed(0)} dB; in ${loud.pitched} % der Zeit fälschlich ein Ton erkannt (Ruhe ${quiet.pitched} %), ${loud.silent} % unter der Stilleschwelle. Rechenzeit je Messung ${loud.cost.toFixed(1)} ms von 20 ms`);
@@ -369,32 +498,74 @@ async function measureEcho() {
 // ---------- Pianorolle ----------
 const canvas = $('roll'), g2 = canvas.getContext('2d');
 let scale = 80;   // Punkte je Sekunde
+let view = null;  // zuletzt gezeichnet: { x0, now }
+const shown = {};
+function setText(id, text) { if (shown[id] !== text) $(id).textContent = shown[id] = text; }
+/** Stimme, deren Liedtext gezeigt wird: die eigene, sonst die nächstgelegene mit Text. */
+function lyricVoice() {
+  const v = score.voices.map((x, i) => i).filter(i => score.voices[i].lyrics);
+  return v.length ? v.reduce((a, b) => Math.abs(a - own) <= Math.abs(b - own) ? a : b) : null;
+}
 function draw() {
   requestAnimationFrame(draw);
   if (!score) return;
   const w = canvas.clientWidth, h = canvas.clientHeight, d = devicePixelRatio || 1;
   if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) { canvas.width = Math.round(w * d); canvas.height = Math.round(h * d); }
   g2.setTransform(d, 0, 0, d, 0, 0); g2.clearRect(0, 0, w, h);
-  const style = getComputedStyle(document.body), fg = style.color, line = style.getPropertyValue('--line');
-  const now = playing ? Math.max(playing.from, positionAt(ctx.currentTime - outputDelay())) : position;
+  const style = getComputedStyle(document.body), fg = style.color, line = style.getPropertyValue('--line'), accent = style.getPropertyValue('--accent');
+  const now = playing ? positionAt(ctx.currentTime - outputDelay()) : position;
   const x0 = w * 0.35, x = p => x0 + (p - now) * scale;
+  view = { x0, now };
+  const lv = lyricVoice(), top = 22, bottom = lv != null ? 22 : 0, rollH = h - top - bottom;
   let lo = Infinity, hi = -Infinity;
-  for (const n of score.voices[own].notes) { lo = Math.min(lo, n.midi - 5); hi = Math.max(hi, n.midi + 8); }
+  for (const n of score.voices[own].notes) if (!n.clap) { lo = Math.min(lo, n.midi - 5); hi = Math.max(hi, n.midi + 8); }
+  if (lo === Infinity) { lo = 48; hi = 72; }
   // Angehalten: auch Ausreißer der Kurve zeigen
   if (!playing) for (const p of curve) if (p.midi != null) { lo = Math.min(lo, Math.max(31, Math.floor(p.midi) - 1)); hi = Math.max(hi, Math.min(86, Math.ceil(p.midi) + 1)); }
-  const row = h / (hi - lo + 1), y = m => h - (m - lo + 0.5) * row;
+  const row = rollH / (hi - lo + 1), y = m => top + rollH - (m - lo + 0.5) * row;
   g2.font = '12px system-ui'; g2.textBaseline = 'middle';
-  for (const b of score.bars) if (x(b.time) > -30 && x(b.time) < w) {
-    g2.fillStyle = line; g2.fillRect(x(b.time), 0, 1, h); g2.fillStyle = fg; g2.fillText(b.number, x(b.time) + 4, 9);
+  // Schleife
+  if (loop) {
+    g2.fillStyle = accent; g2.globalAlpha = 0.12; g2.fillRect(x(loop.a), 0, (loop.b - loop.a) * scale, h);
+    g2.globalAlpha = 1; for (const t of [loop.a, loop.b]) g2.fillRect(x(t) - 5, 0, 10, 22);
+  }
+  // Takt- und Schlaglinien
+  for (const b of score.bars) {
+    if (x(b.end) < -30 || x(b.time) > w) continue;
+    g2.fillStyle = line;
+    if ((b.end - b.time) / Math.max(1, b.beats.length) * scale > 10) { g2.globalAlpha = 0.45; for (const t of b.beats.slice(1)) g2.fillRect(x(t), top, 1, rollH); }
+    g2.globalAlpha = 1; g2.fillRect(x(b.time), top - 6, 1, rollH + 6); g2.fillStyle = fg; g2.fillText(b.number, x(b.time) + 8, 14);
   }
   score.voices.forEach((v, i) => {
-    g2.fillStyle = i === own ? '#2f7de1' : '#8e8e93';
-    for (const n of v.notes) if (x(n.end) > 0 && x(n.start) < w) {
-      g2.globalAlpha = i === own ? (n.start <= now && now < n.end ? 1 : 0.65) : 0.3;
-      g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
-    }
+    if (i === own) return;
+    g2.fillStyle = '#8e8e93'; g2.globalAlpha = 0.3;
+    for (const n of v.notes) if (!n.clap && x(n.end) > 0 && x(n.start) < w) g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
   });
+  for (const n of score.voices[own].notes) {
+    if (x(n.end) < 0 || x(n.start) > w) continue;
+    const sounding = n.start <= now && now < n.end, nx = x(n.start), nw = Math.max(2, (n.end - n.start) * scale - 1.5);
+    if (n.clap) {   // Klatschen: Kreuz auf der Mittellinie
+      const cy = top + rollH / 2; g2.strokeStyle = '#2f7de1'; g2.lineWidth = 2; g2.globalAlpha = sounding ? 1 : 0.65;
+      g2.beginPath(); g2.moveTo(nx, cy - 6); g2.lineTo(nx + 12, cy + 6); g2.moveTo(nx + 12, cy - 6); g2.lineTo(nx, cy + 6); g2.stroke();
+      continue;
+    }
+    g2.globalAlpha = sounding ? 1 : 0.65; g2.fillStyle = sounding ? '#1a5fc0' : '#2f7de1';
+    g2.fillRect(nx, y(n.midi) - row * 0.42, nw, row * 0.84);
+    const r = ratings.get(n);
+    if (r) { g2.globalAlpha = 1; g2.strokeStyle = RATING_COLOR[r.rating]; g2.lineWidth = 2.5; g2.strokeRect(nx - 1, y(n.midi) - row * 0.42 - 1.5, nw + 2, row * 0.84 + 3); }
+  }
   g2.globalAlpha = 1;
+  // Liedtext unten, überlappende Silben weglassen
+  if (lv != null) {
+    g2.font = '13px system-ui'; g2.fillStyle = fg; let right = -Infinity;
+    for (const n of score.voices[lv].notes) {
+      if (!n.lyric || x(n.end) < 0 || x(n.start) > w) continue;
+      const tx = x(n.start), tw = g2.measureText(n.lyric).width;
+      if (tx < right + 4) continue;
+      g2.globalAlpha = n.start <= now && now < n.end ? 1 : 0.7; g2.fillText(n.lyric, tx, h - 11); right = tx + tw;
+    }
+    g2.globalAlpha = 1; g2.font = '12px system-ui';
+  }
   const color = c => c == null ? fg : Math.abs(c) <= 30 ? '#28a745' : Math.abs(c) <= 60 ? '#ff9500' : '#e02020';
   g2.lineWidth = 3; g2.lineCap = 'round';
   for (let i = 1; i < curve.length; i++) {
@@ -403,35 +574,116 @@ function draw() {
     g2.strokeStyle = color(b.cents); g2.beginPath(); g2.moveTo(x(a.position), y(a.midi)); g2.lineTo(x(b.position), y(b.midi)); g2.stroke();
   }
   g2.fillStyle = fg; for (let m = lo; m <= hi; m++) if (row >= 13 || m % 12 === 0) g2.fillText(noteName(m), 4, y(m));
-  g2.fillStyle = '#e02020'; g2.fillRect(x0 - 1, 0, 2, h);
+  // Übersicht über das ganze Stück: Bewertungen und aktuelle Stelle
+  if (ratings.size) {
+    for (const [n, r] of ratings) { g2.fillStyle = RATING_COLOR[r.rating]; g2.fillRect(n.start / score.duration * w, 0, Math.max(1.5, (n.end - n.start) / score.duration * w), 4); }
+    g2.fillStyle = fg; g2.fillRect(now / score.duration * w - 1, 0, 2, 6);
+  }
+  g2.fillStyle = '#e02020'; g2.fillRect(x0 - 1, top - 6, 2, rollH + 6);
+  // Transport und Bewertung
+  const bar = barAt(Math.max(0, now));
+  setText('barText', `Takt ${bar.number} / ${score.bars.at(-1).number}`);
+  if (!seeking) $('seek').value = Math.max(0, Math.min(score.duration, now));
+  const all = [...ratings.values()], good = all.filter(r => r.rating === 'good').length, close = all.filter(r => r.rating === 'close').length;
+  setText('stats', all.length ? `Bewertet ${all.length} Noten: ${good} getroffen, ${close} knapp, ${all.length - good - close} daneben oder nicht gesungen` : '');
   if (busy) return;
   if (lastFrame?.frequency) {
     const m = toMidi(lastFrame.frequency), r = Math.round(m), c = Math.round(100 * (m - r));
-    $('live').textContent = `Gesungen: ${noteName(r)} ${c >= 0 ? '+' : '−'}${Math.abs(c)} Cent`;
+    setText('live', `Gesungen: ${noteName(r)} ${c >= 0 ? '+' : '−'}${Math.abs(c)} Cent`);
     g2.fillStyle = fg; g2.beginPath(); g2.arc(x0, y(m), 4, 0, 7); g2.fill();
-  } else $('live').textContent = stream ? 'Mikrofon hört zu' : '';
+  } else if (!starting) setText('live', stream ? 'Mikrofon hört zu' : '');
 }
 
-let drag = null;
-canvas.onpointerdown = e => { if (!playing && !busy) { drag = { x: e.clientX, position }; canvas.setPointerCapture(e.pointerId); } };
-canvas.onpointermove = e => { if (drag) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale)); };
-canvas.onpointerup = canvas.onpointercancel = () => { drag = null; };
+// Gesten: ein Finger verschiebt (angehalten) oder zieht die Grenzen der Schleife, zwei Finger zoomen die Zeit
+const pointers = new Map();
+let drag = null, pinch = null;
+const timeAtX = px => view.now + (px - view.x0) / scale;
+function snapToBar(t) {
+  const edges = [...score.bars.map(b => b.time), score.duration];
+  return edges.reduce((a, b) => Math.abs(b - t) < Math.abs(a - t) ? b : a);
+}
+canvas.onpointerdown = e => {
+  if (busy || !view) return;
+  pointers.set(e.pointerId, e); canvas.setPointerCapture(e.pointerId);
+  if (pointers.size === 2) {
+    const [p, q] = [...pointers.values()];
+    pinch = { d: Math.hypot(p.clientX - q.clientX, p.clientY - q.clientY), scale }; drag = null; return;
+  }
+  const px = e.offsetX, near = t => Math.abs(px - (view.x0 + (t - view.now) * scale)) < 24;
+  if (loop && e.offsetY < 60 && (near(loop.a) || near(loop.b))) drag = { handle: near(loop.a) && (!near(loop.b) || Math.abs(px - (view.x0 + (loop.a - view.now) * scale)) < Math.abs(px - (view.x0 + (loop.b - view.now) * scale))) ? 'a' : 'b' };
+  else if (!playing) drag = { x: e.clientX, position };
+};
+canvas.onpointermove = e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, e);
+  if (pinch && pointers.size === 2) {
+    const [p, q] = [...pointers.values()];
+    scale = Math.min(400, Math.max(20, pinch.scale * Math.hypot(p.clientX - q.clientX, p.clientY - q.clientY) / Math.max(20, pinch.d)));
+    $('zoomTime').value = scale; return;
+  }
+  if (!drag) return;
+  if (drag.handle) {
+    const t = snapToBar(timeAtX(e.offsetX)), minBar = 0.3;
+    if (drag.handle === 'a' && t < loop.b - minBar) loop.a = t;
+    if (drag.handle === 'b' && t > loop.a + minBar) loop.b = t;
+    drag.moved = true;
+  } else position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
+};
+canvas.onpointerup = canvas.onpointercancel = e => {
+  pointers.delete(e.pointerId);
+  if (pointers.size < 2) pinch = null;
+  if (drag?.handle && drag.moved && playing) guarded(restart)();
+  drag = null;
+};
 
 // ---------- Bedienung ----------
+// Einstellungen je Stück (eigene Stimme, Tempo) und allgemein (Metronom, Einzähler), nur auf diesem Gerät
+const pieceKey = () => `stimmfest.stueck.${score.file ?? score.title}`;
+function savePiece() { try { localStorage.setItem(pieceKey(), JSON.stringify({ voice: score.voices[own].label, tempo: +$('tempo').value })); } catch {} }
 function show(s) {
-  pause(); score = s; position = 0; curve = []; own = s.suggested;
+  pause(); score = s; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
+  s.clicks = s.bars.flatMap(b => b.clicks);
+  let saved = {}; try { saved = JSON.parse(localStorage.getItem(pieceKey())) ?? {}; } catch {}
+  const v = s.voices.findIndex(x => x.label === saved.voice);
+  own = v >= 0 ? v : s.suggested;
+  $('tempo').value = saved.tempo ?? 100; $('tempoText').textContent = `${$('tempo').value} %`;
+  $('seek').max = s.duration;
   $('title').textContent = s.title;
-  $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label, i, false, i === own)));
+  $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label + (v.accompaniment ? ' (Begleitung)' : ''), i, false, i === own)));
   if ($('forget')) $('forget').hidden = true;
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
 }
-const restart = () => { if (playing) { pause(); return play(); } };
+const restart = () => { if (playing) { pause(); return play(position, { countIn: false }); } };
+const jump = p => { const was = playing; pause(); position = Math.max(0, Math.min(score.duration, p)); if (was) return play(position, { countIn: false }); };
 $('mic').onclick = guarded(() => { if (!stream) return startMic(); stopMic(); return route(); });
 $('play').onclick = guarded(() => playing ? pause() : play());
-$('rewind').onclick = guarded(() => { const was = playing; pause(); position = 0; curve = []; if (was) return play(); });
-$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; return restart(); });
+$('rewind').onclick = guarded(() => { curve = []; ratings.clear(); return jump(loop ? loop.a : 0); });
+// Takt zurück: an den Anfang des Takts, kurz danach in den vorigen
+$('barBack').onclick = guarded(() => {
+  const now = playing ? positionAt(ctx.currentTime - outputDelay()) : position, bar = barAt(now), k = score.bars.indexOf(bar);
+  return jump(now - bar.time < 1 * ($('tempo').value / 100) && k > 0 ? score.bars[k - 1].time : bar.time);
+});
+let seeking = false;
+$('seek').oninput = () => { seeking = true; if (!playing) position = +$('seek').value; };
+$('seek').onchange = guarded(() => { seeking = false; return jump(+$('seek').value); });
+$('loop').onclick = guarded(() => {
+  if (loop) loop = null;
+  else {
+    // Vier Takte ab dem aktuellen
+    const now = playing ? positionAt(ctx.currentTime - outputDelay()) : position, k = score.bars.indexOf(barAt(now));
+    loop = { a: score.bars[k].time, b: score.bars[Math.min(score.bars.length - 1, k + 3)].end };
+  }
+  $('loop').classList.toggle('on', !!loop);
+  return restart();
+});
+$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; ratings.clear(); savePiece(); return restart(); });
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
-$('tempo').onchange = $('others').onchange = guarded(restart);
+$('tempo').onchange = guarded(() => { savePiece(); return restart(); });
+for (const id of ['ownVol', 'others', 'ownMute', 'othersMute']) $(id).oninput = levels;
+for (const id of ['metronome', 'countIn']) {
+  $(id).checked = localStorage.getItem(`stimmfest.${id}`) === '1';
+  $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).checked ? '1' : '0'); } catch {} };
+}
 $('ec').onchange = guarded(() => { if (stream) return startMic(); });
 $('input').onchange = guarded(() => { if (stream) return startMic(); });
 $('extra').oninput = () => { $('extraText').textContent = `${$('extra').value} ms`; };
@@ -510,4 +762,4 @@ show(demoScore());
 })().catch(e => { log(`Gespeicherte Stücke nicht lesbar: ${e.message}`); fillLibrary().catch(() => {}); });
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
-export const debug = { get curve() { return curve; }, get score() { return score; }, roundTrip, show, loadScore };
+export const debug = { get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
