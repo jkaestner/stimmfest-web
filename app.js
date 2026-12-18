@@ -29,7 +29,7 @@ const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 // ---------- Audio ----------
 async function ensureAudio() {
   if (!ctx) {
-    if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
+    sessionType();
     ctx = new AudioContext({ latencyHint: 'interactive' });
     // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
     const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
@@ -75,11 +75,19 @@ async function route() {
   if (playing) { bus.disconnect(); bus.connect(out); }
 }
 
+/**
+ * iOS-Audiositzung: Ohne Mikrofon „playback“ (Lautsprecher, auch bei Stummschalter). Mit Mikrofon „auto“: Bei
+ * „play-and-record“ kommt der Ton aus der Hörmuschel, die Basstöne praktisch nicht wiedergibt (am iPhone gemessen).
+ */
+function sessionType() {
+  if (navigator.audioSession) navigator.audioSession.type = stream ? 'auto' : 'playback';
+}
+
 async function startMic() {
   take = null; $('save').disabled = true;
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
   stopMic();
-  if (navigator.audioSession) navigator.audioSession.type = 'play-and-record';
+  if (navigator.audioSession) navigator.audioSession.type = 'auto';
   const open = deviceId => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
   const choice = $('input').value;
   stream = await open(choice);
@@ -116,6 +124,7 @@ function stopMic() {
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
   source?.disconnect(); capture?.disconnect();
   stream = source = capture = null; lastFrame = null;
+  sessionType();
   $('mic').textContent = 'Mikrofon einschalten';
 }
 
@@ -129,7 +138,9 @@ const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate
 async function play(from = position) {
   await ensureAudio(); await route();
   if (from >= score.duration - 0.05) from = 0;
-  bus = ctx.createGain(); bus.gain.value = Math.min(0.7, 1.5 / (1 + (score.voices.length - 1) * $('others').value / 100));   // Reserve gegen Übersteuern bus.connect(out);
+  // Reserve gegen Übersteuern, wenn mehrere Stimmen zugleich anschlagen
+  bus = ctx.createGain(); bus.gain.value = Math.min(0.7, 1.5 / (1 + (score.voices.length - 1) * $('others').value / 100));
+  bus.connect(out);
   playing = { at: ctx.currentTime + 0.15, from, rate: $('tempo').value / 100 };
   next = score.voices.map(v => v.notes.findIndex(n => n.end > from + 0.02));
   curve = curve.filter(p => p.position < from);
