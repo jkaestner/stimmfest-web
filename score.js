@@ -72,7 +72,7 @@ export async function loadScore(file) {
   let buffer = await file.arrayBuffer();
   const head = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
   if (head[0] === 0x50 && head[1] === 0x4b) buffer = await unzipScore(buffer);
-  return parseScore(parseXML(buffer), file.name.replace(/\.(mxl|musicxml|xml)$/i, ''));
+  return { ...parseScore(parseXML(buffer), file.name.replace(/\.(mxl|musicxml|xml)$/i, '')), file: file.name };
 }
 
 function parseScore(doc, title) {

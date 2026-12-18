@@ -137,8 +137,23 @@ const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
 const totalDelay = () => (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
 const positionAt = t => playing ? playing.from + (t - playing.at) * playing.rate : position;
 
+let starting = false;
 async function play(from = position) {
-  await ensureAudio(); await route();
+  // Erster Start lädt die Klaviertöne (am iPhone etwa 1 s): währenddessen sperren, sonst liefen bei
+  // erneutem Tippen zwei Wiedergaben gegeneinander versetzt
+  if (starting || playing) return;
+  starting = true; $('play').disabled = true;
+  const t0 = performance.now();
+  if (!piano) $('live').textContent = 'Klavierklang wird geladen …';
+  try { await ensureAudio(); await route(); } finally { starting = false; $('play').disabled = false; }
+  const waited = performance.now() - t0;
+  log(`Start bei ${from.toFixed(1)} s${waited > 300 ? ` nach ${(waited / 1000).toFixed(1)} s Laden` : ''}: Mikrofon ${stream ? `an, Echounterdrückung ${$('ec').checked ? 'an' : 'aus'}` : 'aus'}, Ausgleich ${$('extra').value} ms, outputLatency ${ms(ctx.outputLatency)}, ${ctx.sampleRate} Hz`);
+  const clock = { audio: ctx.currentTime, wall: performance.now() };
+  setTimeout(() => {   // läuft die Audio-Uhr mit?
+    if (!playing) return;
+    const audio = ctx.currentTime - clock.audio, wall = (performance.now() - clock.wall) / 1000;
+    if (Math.abs(audio - wall) > 0.1) log(`Audio-Uhr: ${audio.toFixed(2)} s in ${wall.toFixed(2)} s (${ctx.state})`);
+  }, 2000);
   if (from >= score.duration - 0.05) from = 0;
   // Reserve gegen Übersteuern, wenn mehrere Stimmen zugleich anschlagen
   bus = ctx.createGain(); bus.gain.value = Math.min(0.7, 1.5 / (1 + (score.voices.length - 1) * $('others').value / 100));
@@ -407,6 +422,7 @@ function show(s) {
   pause(); score = s; position = 0; curve = []; own = s.suggested;
   $('title').textContent = s.title;
   $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label, i, false, i === own)));
+  if ($('forget')) $('forget').hidden = true;
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
 }
 const restart = () => { if (playing) { pause(); return play(); } };
@@ -423,7 +439,49 @@ $('zoomTime').oninput = () => { scale = +$('zoomTime').value; };
 $('zoomPitch').oninput = () => { canvas.style.height = `${$('zoomPitch').value}px`; };
 $('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
-$('file').onchange = guarded(async () => { const f = $('file').files[0]; $('file').value = ''; if (f) show(await loadScore(f)); });
+$('file').onchange = guarded(async () => {
+  const f = $('file').files[0]; $('file').value = '';
+  if (!f) return;
+  $('title').textContent = `„${f.name}“ wird geladen …`;
+  show(await loadScore(f));
+  await library.save(f).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
+  await fillLibrary();
+});
+$('library').onchange = guarded(async () => {
+  const name = $('library').value; $('library').value = '';
+  if (!name) return;
+  $('title').textContent = `„${name}“ wird geladen …`;
+  show(await loadScore(await library.get(name)));
+  await library.touch(name); await fillLibrary();
+});
+$('forget').onclick = guarded(async () => {
+  if (!score.file || !confirm(`„${score.file}“ aus den gespeicherten Stücken entfernen?`)) return;
+  await library.remove(score.file); await fillLibrary();
+});
+
+// ---------- Gespeicherte Stücke (IndexedDB, nur auf diesem Gerät) ----------
+const library = (() => {
+  const db = new Promise((ok, fail) => {
+    const r = indexedDB.open('stimmfest', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('stuecke', { keyPath: 'name' });
+    r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error);
+  });
+  const run = async (mode, f) => { const t = (await db).transaction('stuecke', mode), s = t.objectStore('stuecke');
+    return new Promise((ok, fail) => { const r = f(s); t.oncomplete = () => ok(r?.result); t.onerror = () => fail(t.error); }); };
+  return {
+    // Blob als ArrayBuffer ablegen: Safari verliert Blobs in IndexedDB gelegentlich
+    save: async file => { const data = await file.arrayBuffer(); return run('readwrite', s => s.put({ name: file.name, data, used: Date.now() })); },
+    get: async name => { const e = await run('readonly', s => s.get(name)); return new File([e.data], e.name); },
+    touch: async name => { const e = await run('readonly', s => s.get(name)); e.used = Date.now(); return run('readwrite', s => s.put(e)); },
+    remove: name => run('readwrite', s => s.delete(name)),
+    list: async () => (await run('readonly', s => s.getAll())).map(e => ({ name: e.name, used: e.used })).sort((a, b) => b.used - a.used),
+  };
+})();
+async function fillLibrary() {
+  const items = await library.list();
+  $('library').replaceChildren(new Option(items.length ? `Gespeicherte Stücke (${items.length})` : 'Noch keine gespeicherten Stücke', ''), ...items.map(i => new Option(i.name.replace(/\.(mxl|musicxml|xml)$/i, ''), i.name)));
+  $('forget').hidden = !items.some(i => i.name === score?.file);
+}
 $('latency').onclick = guarded(() => measure(measureLatency));
 $('echo').onclick = guarded(() => measure(measureEcho));
 $('copy').onclick = guarded(async () => { await navigator.clipboard.writeText($('log').textContent); $('copy').textContent = 'Kopiert'; setTimeout(() => { $('copy').textContent = 'Protokoll kopieren'; }, 1500); });
@@ -443,6 +501,13 @@ document.addEventListener('visibilitychange', () => {
 log(navigator.userAgent);
 log(`Als App gestartet: ${matchMedia('(display-mode: standalone)').matches ? 'ja' : 'nein'}, HTTPS: ${isSecureContext ? 'ja' : 'nein'}`);
 show(demoScore());
+// Zuletzt benutztes Stück wieder öffnen; Speicher als dauerhaft anmelden (sonst darf iOS ihn räumen)
+(async () => {
+  navigator.storage?.persist?.().then(p => log(`Dauerhafter Speicher: ${p ? 'ja' : 'nein'}`));
+  const items = await library.list();
+  if (items.length) { $('title').textContent = `„${items[0].name}“ wird geladen …`; show(await loadScore(await library.get(items[0].name))); }
+  await fillLibrary();
+})().catch(e => { log(`Gespeicherte Stücke nicht lesbar: ${e.message}`); fillLibrary().catch(() => {}); });
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
 export const debug = { get curve() { return curve; }, get score() { return score; }, roundTrip, show, loadScore };
