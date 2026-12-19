@@ -467,7 +467,7 @@ function onFrame(f) {
 }
 
 // ---------- Messungen ----------
-const LOCKED = ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'file', 'library'];
+const LOCKED = ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
 async function measure(f) {
   if (busy) return;
   pause(); busy = true;
@@ -791,7 +791,6 @@ function show(s) {
   $('seek').max = s.duration;
   $('title').textContent = s.title;
   $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label + (v.accompaniment ? ' (Begleitung)' : ''), i, false, i === own)));
-  if ($('forget')) $('forget').hidden = true;
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
 }
 const restart = () => { if (playing) { pause(); return play(position, { countIn: false }); } };
@@ -843,49 +842,157 @@ for (const id of ['rangeLow', 'rangeHigh']) {
 fitVoiceRange();
 $('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
-$('file').onchange = guarded(async () => {
-  const f = $('file').files[0]; $('file').value = '';
-  if (!f) return;
-  $('title').textContent = `„${f.name}“ wird geladen …`;
-  show(await loadScore(f));
-  await library.save(f).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
-  await fillLibrary();
-});
-$('library').onchange = guarded(async () => {
-  const name = $('library').value; $('library').value = '';
-  if (!name) return;
-  $('title').textContent = `„${name}“ wird geladen …`;
-  show(await loadScore(await library.get(name)));
-  await library.touch(name); await fillLibrary();
-});
-$('forget').onclick = guarded(async () => {
-  if (!score.file || !confirm(`„${score.file}“ aus den gespeicherten Stücken entfernen?`)) return;
-  await library.remove(score.file); await fillLibrary();
-});
-
-// ---------- Gespeicherte Stücke (IndexedDB, nur auf diesem Gerät) ----------
+// ---------- Gespeicherte Stücke mit Ordnern (IndexedDB, nur auf diesem Gerät) ----------
+// Stück: { name (Dateiname, eindeutig), folder ('' = oberste Ebene, sonst „A/B“), data, used }; Ordner: { path }
 const library = (() => {
   const db = new Promise((ok, fail) => {
-    const r = indexedDB.open('stimmfest', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('stuecke', { keyPath: 'name' });
+    const r = indexedDB.open('stimmfest', 2);
+    r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains('stuecke')) r.result.createObjectStore('stuecke', { keyPath: 'name' });
+      if (!r.result.objectStoreNames.contains('ordner')) r.result.createObjectStore('ordner', { keyPath: 'path' });
+    };
     r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error);
   });
-  const run = async (mode, f) => { const t = (await db).transaction('stuecke', mode), s = t.objectStore('stuecke');
-    return new Promise((ok, fail) => { const r = f(s); t.oncomplete = () => ok(r?.result); t.onerror = () => fail(t.error); }); };
+  // Mehrere Änderungen in einer Transaktion: alles oder nichts
+  const run = async (stores, mode, f) => { const t = (await db).transaction(stores, mode);
+    return new Promise((ok, fail) => { const r = f(...[].concat(stores).map(n => t.objectStore(n))); t.oncomplete = () => ok(r?.result); t.onerror = () => fail(t.error); t.onabort = () => fail(t.error); }); };
+  const all = async store => run(store, 'readonly', s => s.getAll());
+  const inside = (path, folder) => folder === path || folder.startsWith(path + '/');
   return {
     // Blob als ArrayBuffer ablegen: Safari verliert Blobs in IndexedDB gelegentlich
-    save: async file => { const data = await file.arrayBuffer(); return run('readwrite', s => s.put({ name: file.name, data, used: Date.now() })); },
-    get: async name => { const e = await run('readonly', s => s.get(name)); return new File([e.data], e.name); },
-    touch: async name => { const e = await run('readonly', s => s.get(name)); e.used = Date.now(); return run('readwrite', s => s.put(e)); },
-    remove: name => run('readwrite', s => s.delete(name)),
-    list: async () => (await run('readonly', s => s.getAll())).map(e => ({ name: e.name, used: e.used })).sort((a, b) => b.used - a.used),
+    save: async (file, folder = '') => { const data = await file.arrayBuffer(); return run('stuecke', 'readwrite', s => s.put({ name: file.name, folder, data, used: Date.now() })); },
+    get: async name => { const e = await run('stuecke', 'readonly', s => s.get(name)); return new File([e.data], e.name); },
+    touch: async name => { const e = await run('stuecke', 'readonly', s => s.get(name)); e.used = Date.now(); return run('stuecke', 'readwrite', s => s.put(e)); },
+    remove: name => run('stuecke', 'readwrite', s => s.delete(name)),
+    list: async () => (await all('stuecke')).map(e => ({ name: e.name, folder: e.folder ?? '', used: e.used })),
+    folders: async () => (await all('ordner')).map(f => f.path),
+    addFolder: path => run('ordner', 'readwrite', s => s.put({ path })),
+    move: async (name, folder) => { const e = await run('stuecke', 'readonly', s => s.get(name)); e.folder = folder; return run('stuecke', 'readwrite', s => s.put(e)); },
+    rename: async (name, to) => { const e = await run('stuecke', 'readonly', s => s.get(name)); return run('stuecke', 'readwrite', s => { s.delete(name); return s.put({ ...e, name: to }); }); },
+    /** Ordner umbenennen oder verschieben: Pfad samt Unterordnern und Stücken ändern. */
+    moveFolder: async (path, to) => {
+      const [pieces, folders] = await Promise.all([all('stuecke'), all('ordner')]);
+      return run(['stuecke', 'ordner'], 'readwrite', (s, o) => {
+        for (const f of folders) if (inside(path, f.path)) { o.delete(f.path); o.put({ path: to + f.path.slice(path.length) }); }
+        for (const e of pieces) if (inside(path, e.folder ?? '')) s.put({ ...e, folder: to + e.folder.slice(path.length) });
+      });
+    },
+    removeFolder: async path => {
+      const [pieces, folders] = await Promise.all([all('stuecke'), all('ordner')]);
+      return run(['stuecke', 'ordner'], 'readwrite', (s, o) => {
+        for (const f of folders) if (inside(path, f.path)) o.delete(f.path);
+        for (const e of pieces) if (inside(path, e.folder ?? '')) s.delete(e.name);
+      });
+    },
   };
 })();
-async function fillLibrary() {
-  const items = await library.list();
-  $('library').replaceChildren(new Option(items.length ? `Gespeicherte Stücke (${items.length})` : 'Noch keine gespeicherten Stücke', ''), ...items.map(i => new Option(i.name.replace(/\.(mxl|musicxml|xml)$/i, ''), i.name)));
-  $('forget').hidden = !items.some(i => i.name === score?.file);
+
+let libFolder = localStorage.getItem('stimmfest.ordner') ?? '';
+const shortName = n => n.replace(/\.(mxl|musicxml|xml)$/i, '');
+const leaf = p => p.split('/').at(-1);
+async function openPiece(name) {
+  $('title').textContent = `„${shortName(name)}“ wird geladen …`;
+  show(await loadScore(await library.get(name)));
+  await library.touch(name);
 }
+/** Stückeliste: Ordnerweg oben, dann Unterordner und Stücke des aktuellen Ordners, je mit Aktionen. */
+async function fillLibrary() {
+  const [pieces, folders] = await Promise.all([library.list(), library.folders()]);
+  if (libFolder && !folders.includes(libFolder)) libFolder = '';
+  try { localStorage.setItem('stimmfest.ordner', libFolder); } catch {}
+  // Ordnerweg
+  const parts = libFolder ? libFolder.split('/') : [];
+  $('libPath').replaceChildren(...['Stücke', ...parts].flatMap((name, i) => {
+    const b = document.createElement('button'); b.className = 'link'; b.textContent = name;
+    b.onclick = guarded(() => { libFolder = parts.slice(0, i).join('/'); return fillLibrary(); });
+    return i ? [document.createTextNode(' › '), b] : [b];
+  }));
+  const subfolders = folders.filter(f => f.startsWith(libFolder ? libFolder + '/' : '') && !f.slice(libFolder ? libFolder.length + 1 : 0).includes('/')).sort((a, b) => a.localeCompare(b, 'de'));
+  const here = pieces.filter(p => p.folder === libFolder).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  const targets = ['', ...folders].sort((a, b) => a.localeCompare(b, 'de'));
+  const actions = (isFolder, id) => {
+    const sel = document.createElement('select'); sel.className = 'more'; sel.setAttribute('aria-label', 'Aktionen');
+    sel.append(new Option('⋯', ''), new Option('Umbenennen', 'rename'));
+    const move = document.createElement('optgroup'); move.label = 'Verschieben nach';
+    for (const t of targets) if (!(isFolder && (t === id || t.startsWith(id + '/'))) && t !== (isFolder ? id.split('/').slice(0, -1).join('/') : libFolder))
+      move.append(new Option(t ? t.replaceAll('/', ' › ') : 'Stücke (oberste Ebene)', 'move:' + t));
+    if (move.children.length) sel.append(move);
+    sel.append(new Option('Löschen', 'delete'));
+    sel.onchange = guarded(async () => { const a = sel.value; sel.value = ''; await libraryAction(isFolder, id, a); });
+    return sel;
+  };
+  const rows = [
+    ...subfolders.map(f => { const row = document.createElement('div'); row.className = 'librow';
+      const b = document.createElement('button'); b.className = 'name'; b.textContent = `📁 ${leaf(f)}`;
+      b.onclick = guarded(() => { libFolder = f; return fillLibrary(); });
+      row.append(b, actions(true, f)); return row; }),
+    ...here.map(p => { const row = document.createElement('div'); row.className = 'librow';
+      const b = document.createElement('button'); b.className = 'name'; b.textContent = (p.name === score?.file ? '✓ ' : '') + shortName(p.name);
+      b.onclick = guarded(async () => { $('libDialog').close(); await openPiece(p.name); });
+      row.append(b, actions(false, p.name)); return row; }),
+  ];
+  $('libList').replaceChildren(...(rows.length ? rows : [Object.assign(document.createElement('p'), { textContent: libFolder ? 'Dieser Ordner ist leer.' : 'Noch keine Stücke. Mit „Stück importieren“ eine MusicXML-Datei (.mxl) hinzufügen.' })]));
+}
+async function libraryAction(isFolder, id, action) {
+  if (!action) return;
+  const parent = isFolder ? id.split('/').slice(0, -1).join('/') : null;
+  if (action === 'rename') {
+    const old = isFolder ? leaf(id) : shortName(id);
+    const to = prompt(isFolder ? 'Neuer Name des Ordners' : 'Neuer Name des Stücks', old)?.trim().replaceAll('/', '-');
+    if (!to || to === old) return;
+    if (isFolder) {
+      const path = parent ? `${parent}/${to}` : to;
+      if ((await library.folders()).includes(path)) throw new Error(`Einen Ordner „${to}“ gibt es hier schon.`);
+      await library.moveFolder(id, path);
+    } else {
+      const name = to + (id.match(/\.(mxl|musicxml|xml)$/i)?.[0] ?? '');
+      if ((await library.list()).some(p => p.name === name)) throw new Error(`Ein Stück „${to}“ gibt es schon.`);
+      await library.rename(id, name);
+      // Einstellungen des Stücks mitnehmen
+      const k = n => `stimmfest.stueck.${n}`, v = localStorage.getItem(k(id));
+      if (v != null) { localStorage.setItem(k(name), v); localStorage.removeItem(k(id)); }
+      if (score?.file === id) { score.file = name; score.title = to; $('title').textContent = to; }
+    }
+  } else if (action.startsWith('move:')) {
+    const target = action.slice(5);
+    if (isFolder) {
+      const path = target ? `${target}/${leaf(id)}` : leaf(id);
+      if ((await library.folders()).includes(path)) throw new Error(`Dort gibt es schon einen Ordner „${leaf(id)}“.`);
+      await library.moveFolder(id, path);
+    } else await library.move(id, target);
+  } else if (action === 'delete') {
+    if (isFolder) {
+      const n = (await library.list()).filter(p => p.folder === id || p.folder.startsWith(id + '/')).length;
+      if (!confirm(`Ordner „${leaf(id)}“${n ? ` mit ${n} Stück${n === 1 ? '' : 'en'}` : ''} löschen?`)) return;
+      await library.removeFolder(id);
+    } else {
+      if (!confirm(`„${shortName(id)}“ löschen?`)) return;
+      await library.remove(id);
+    }
+  }
+  await fillLibrary();
+}
+$('libOpen').onclick = guarded(async () => { await fillLibrary(); $('libDialog').showModal(); });
+$('libClose').onclick = () => $('libDialog').close();
+$('newFolder').onclick = guarded(async () => {
+  const name = prompt('Name des neuen Ordners')?.trim().replaceAll('/', '-');
+  if (!name) return;
+  const path = libFolder ? `${libFolder}/${name}` : name;
+  if ((await library.folders()).includes(path)) throw new Error(`Einen Ordner „${name}“ gibt es hier schon.`);
+  await library.addFolder(path); await fillLibrary();
+});
+$('file').onchange = guarded(async () => {
+  const files = [...$('file').files]; $('file').value = '';
+  if (!files.length) return;
+  // Erst prüfen, ob die Datei lesbar ist, dann im aktuellen Ordner speichern
+  for (const f of files) {
+    const s = await loadScore(f);
+    await library.save(f, libFolder).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
+    if (f === files.at(-1)) { show(s); await library.touch(f.name); }
+  }
+  await fillLibrary();
+  if (files.length === 1) $('libDialog').close();
+});
 $('latency').onclick = guarded(() => measure(measureLatency));
 $('echo').onclick = guarded(() => measure(measureEcho));
 $('copy').onclick = guarded(async () => { await navigator.clipboard.writeText($('log').textContent); $('copy').textContent = 'Kopiert'; setTimeout(() => { $('copy').textContent = 'Protokoll kopieren'; }, 1500); });
@@ -908,10 +1015,9 @@ show(demoScore());
 // Zuletzt benutztes Stück wieder öffnen; Speicher als dauerhaft anmelden (sonst darf iOS ihn räumen)
 (async () => {
   navigator.storage?.persist?.().then(p => log(`Dauerhafter Speicher: ${p ? 'ja' : 'nein'}`));
-  const items = await library.list();
-  if (items.length) { $('title').textContent = `„${items[0].name}“ wird geladen …`; show(await loadScore(await library.get(items[0].name))); }
-  await fillLibrary();
-})().catch(e => { log(`Gespeicherte Stücke nicht lesbar: ${e.message}`); fillLibrary().catch(() => {}); });
+  const items = (await library.list()).sort((a, b) => b.used - a.used);
+  if (items.length) await openPiece(items[0].name);
+})().catch(e => log(`Gespeicherte Stücke nicht lesbar: ${e.message}`));
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
 export const debug = { get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };

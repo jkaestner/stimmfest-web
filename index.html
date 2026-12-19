@@ -30,19 +30,32 @@ button.zoom { position:absolute; left:4px; min-height:0; width:28px; height:28px
 button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 #live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
-#error { color:#d70015; font-weight:600 } .dim { color:var(--dim); font-size:14px }
+#error { color:#d70015; font-weight:600 }
+.title { font-size:18px } .between { justify-content:space-between }
+dialog { width:min(560px, calc(100vw - 24px)); max-height:85vh; border:1px solid var(--line); border-radius:14px; background:var(--bg); color:var(--fg); padding:12px 16px }
+dialog::backdrop { background:rgba(0,0,0,.35) }
+button.link { border:none; background:none; padding:4px 2px; min-height:36px; color:var(--accent); font-weight:600 }
+.librow { display:flex; gap:8px; align-items:center; border-bottom:1px solid var(--line); padding:4px 0 }
+.librow button.name { flex:1; text-align:left; border:none; background:none; padding:8px 4px }
+.librow select.more { min-height:36px; padding:4px 8px; width:auto } .dim { color:var(--dim); font-size:14px }
 </style>
 </head>
 <body>
 <h1>Stimmfest Web-Prototyp</h1>
 <div id="error" role="alert"></div>
 <div class="row">
-  <button id="mic" class="main">Mikrofon einschalten</button>
-  <label class="file">Stück öffnen<input id="file" type="file"></label>
-  <select id="library"><option value="">Gespeicherte Stücke</option></select>
-  <button id="forget" hidden>Entfernen</button>
+  <button id="libOpen">Stücke …</button>
+  <strong id="title" class="title"></strong>
 </div>
-<div id="title"></div>
+<dialog id="libDialog">
+  <div class="row between"><div id="libPath"></div><button id="libClose">Fertig</button></div>
+  <div class="row">
+    <label class="file">Stück importieren<input id="file" type="file" multiple></label>
+    <button id="newFolder">Neuer Ordner</button>
+  </div>
+  <div id="libList"></div>
+  <p class="hint">Die Stücke bleiben nur auf diesem Gerät gespeichert (in Safari und in der Home-Bildschirm-App getrennt).</p>
+</dialog>
 <div class="row">
   <button id="play" class="main">Start</button>
   <button id="barBack" aria-label="Takt zurück">◀︎ Takt</button>
@@ -76,6 +89,11 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
 <div class="row">
   <label>Mein Stimmumfang <select id="rangeLow"></select></label>
   <label>bis <select id="rangeHigh"></select></label>
+</div>
+
+<h2>Mitsingen</h2>
+<div class="row">
+  <button id="mic" class="main">Mikrofon einschalten</button>
 </div>
 <div class="row">
   <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>
