@@ -1,4 +1,5 @@
 import { loadScore, demoScore } from './score.js';
+import { decodeRecording, alignRecording, syncFits, warpScore } from './recording.js';
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -9,6 +10,11 @@ const toMidi = f => 69 + 12 * Math.log2(f / 440);
 
 let score, own = 0, ctx, bus, mixOwn, mixOthers, mixClick, out, callSink, callPlayer, wave, stream, source, capture, worker;
 let clickSounds, clapSound, workletCtx = null;
+// Chor-Aufnahme des geöffneten Stücks: { piece, name, sync, buffer (AudioBuffer, sobald entschlüsselt), ready }.
+// Ist sie eingeschaltet, ist `score` das in Aufnahme-Zeit umgerechnete Stück (score.base = Original).
+let baseScore = null, rec = null, mixRec = null;
+const recOn = () => !!score?.base;
+const tempoRate = () => recOn() ? 1 : $('tempo').value / 100;
 // Wiedergabe in Abschnitten („Durchgängen“): ohne Schleife einer bis zum Ende, mit Schleife je Durchgang einer.
 // playing = { rate, from, loop, segs: [{ at: AudioContext-Zeit, from, to: Stelle im Stück, … }] }
 let playing = null;
@@ -275,7 +281,17 @@ function addSeg(at, from, to) {
     click: first(score.clicks, c => c.time >= from - 1e-3),
     rateIdx: first(score.voices[own].notes, n => n.start >= from - 0.01) };
   playing.segs.push(s);
+  if (recOn() && rec?.buffer) startRec(s);
   return s;
+}
+/** Aufnahme für einen Abschnitt starten (Stelle im Stück = Zeit in der Aufnahme). */
+function startRec(s) {
+  const lo = Math.max(s.from, rec.sync.trimStart ?? 0), hi = Math.min(s.to, rec.sync.trimEnd ?? Infinity, rec.buffer.duration);
+  if (hi - lo < 0.05) return;
+  const at = s.at + (lo - s.from), late = Math.max(0, ctx.currentTime - at), src = ctx.createBufferSource();
+  src.buffer = rec.buffer; src.connect(mixRec);
+  src.start(at + late, lo + late, hi - lo - late);
+  playing.recs.push(src);
 }
 /** Lautstärken aus dem Mischpult, wirken sofort. */
 function levels() {
@@ -285,6 +301,7 @@ function levels() {
   // Reserve gegen Übersteuern, wenn mehrere Stimmen zugleich anschlagen
   set(bus, Math.min(0.7, 1.5 / Math.max(0.01, o + (score.voices.length - 1) * a)));
   set(mixOwn, o); set(mixOthers, a);
+  if (mixRec) set(mixRec, $('recMute').checked ? 0 : $('recVol').value / 100);
 }
 
 let starting = false;
@@ -296,7 +313,10 @@ async function play(from = position, { countIn = $('countIn').checked } = {}) {
   starting = true; $('play').disabled = true;
   const t0 = performance.now();
   if (!piano) setText('live', 'Klavierklang wird geladen …');
-  try { await ensureAudio(); await route(); } finally { starting = false; $('play').disabled = false; }
+  try {
+    await ensureAudio(); await route();
+    if (recOn() && !rec.buffer) { setText('live', 'Aufnahme wird geladen …'); await rec.ready; setText('live', ''); }
+  } finally { starting = false; $('play').disabled = false; }
   const waited = performance.now() - t0;
   log(`Start bei ${from.toFixed(1)} s${waited > 300 ? ` nach ${(waited / 1000).toFixed(1)} s Laden` : ''}: Mikrofon ${stream ? `an, Echounterdrückung ${$('ec').checked ? 'an' : 'aus'}` : 'aus'}, Ausgleich ${$('extra').value} ms, outputLatency ${ms(ctx.outputLatency)}, ${ctx.sampleRate} Hz`);
   const clock = { audio: ctx.currentTime, wall: performance.now() };
@@ -311,8 +331,9 @@ async function play(from = position, { countIn = $('countIn').checked } = {}) {
   mixClick.gain.value = 0.5;
   for (const g of [mixOwn, mixOthers, mixClick]) g.connect(bus);
   bus.connect(out);
-  const rate = $('tempo').value / 100, lead = countIn ? countBar(from) : null;
-  playing = { rate, from, loop: loop && { ...loop }, segs: [] };
+  mixRec = ctx.createGain(); mixRec.connect(out);   // Aufnahme ohne die Reserve der Notenstimmen
+  const rate = tempoRate(), lead = countIn ? countBar(from) : null;
+  playing = { rate, from, loop: loop && { ...loop }, segs: [], recs: [] };
   levels();
   const at = ctx.currentTime + 0.15 + (lead ? lead.length / rate : 0);
   addSeg(at, from, playing.loop ? playing.loop.b : score.duration);
@@ -405,8 +426,10 @@ function pause() {
   // In Einzähler oder Pause der Schleife: an den Anfang des Abschnitts
   position = Math.min(score.duration, Math.max(0, s.from, s.from + (t - s.at) * playing.rate));
   if (loop && position >= loop.b - 0.05) position = loop.a;
+  for (const r of playing.recs) try { r.stop(ctx.currentTime + 0.05); } catch {}
   clearInterval(timer); playing = null;
   const old = bus; old.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => old.disconnect(), 100);
+  const oldRec = mixRec; oldRec.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => oldRec.disconnect(), 100);
   $('play').textContent = 'Start';
   const rated = curve.filter(p => p.cents != null);
   if (fresh && rated.length > 25 && !busy) {
@@ -741,7 +764,7 @@ async function previewAt(px, py) {
   const own_ = hit.voice === own, level = own_ ? ($('ownMute').checked ? 1 : $('ownVol').value / 100) : $('others').value / 100;
   const gain = ctx.createGain(); gain.gain.value = 0.7 * Math.max(level, 0.05); gain.connect(out);
   // So lang wie im aktuellen Tempo, aber kurz genug zum schnellen Durchtippen
-  const seconds = Math.min(2.5, Math.max(0.25, (hit.n.end - hit.n.start) / ($('tempo').value / 100)));
+  const seconds = Math.min(2.5, Math.max(0.25, (hit.n.end - hit.n.start) / tempoRate()));
   tone(hit.n, ctx.currentTime + 0.01, ctx.currentTime + 0.01 + seconds, gain);
   preview = { note: hit.n, gain, timer: setTimeout(stopPreview, seconds * 1000 + 100) };
 }
@@ -814,7 +837,7 @@ canvas.onpointerup = canvas.onpointercancel = e => {
 const pieceKey = () => `stimmfest.stueck.${score.file ?? score.title}`;
 function savePiece() { try { localStorage.setItem(pieceKey(), JSON.stringify({ voice: score.voices[own].label, tempo: +$('tempo').value })); } catch {} }
 function show(s) {
-  pause(); score = s; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
+  pause(); score = baseScore = s; rec = null; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
   s.clicks = s.bars.flatMap(b => b.clicks);
   if ($('rangeLow').options.length) fitVoiceRange();
   let saved = {}; try { saved = JSON.parse(localStorage.getItem(pieceKey())) ?? {}; } catch {}
@@ -825,6 +848,7 @@ function show(s) {
   $('title').textContent = s.title;
   $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label + (v.accompaniment ? ' (Begleitung)' : ''), i, false, i === own)));
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
+  recUI();
 }
 const restart = () => { if (playing) { pause(); return play(position, { countIn: false }); } };
 const jump = p => { const was = playing; pause(); position = Math.max(0, Math.min(score.duration, p)); if (was) return play(position, { countIn: false }); };
@@ -834,7 +858,7 @@ $('rewind').onclick = guarded(() => { curve = []; ratings.clear(); return jump(l
 // Takt zurück: an den Anfang des Takts, kurz danach in den vorigen
 $('barBack').onclick = guarded(() => {
   const now = playing ? positionAt(ctx.currentTime - outputDelay()) : position, bar = barAt(now), k = score.bars.indexOf(bar);
-  return jump(now - bar.time < 1 * ($('tempo').value / 100) && k > 0 ? score.bars[k - 1].time : bar.time);
+  return jump(now - bar.time < 1 * tempoRate() && k > 0 ? score.bars[k - 1].time : bar.time);
 });
 let seeking = false;
 // Zeitleiste: beim Ziehen anhalten und mitlaufen lassen, beim Loslassen dort weiterspielen
@@ -854,7 +878,9 @@ $('loop').onclick = guarded(() => {
 $('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; ratings.clear(); savePiece(); fitVoiceRange(); return restart(); });
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = guarded(() => { savePiece(); return restart(); });
-for (const id of ['ownVol', 'others', 'ownMute', 'othersMute']) $(id).oninput = levels;
+for (const id of ['ownVol', 'others', 'ownMute', 'othersMute', 'recMute']) $(id).oninput = levels;
+$('recVol').value = localStorage.getItem('stimmfest.recVol') ?? 80;
+$('recVol').oninput = () => { levels(); try { localStorage.setItem('stimmfest.recVol', $('recVol').value); } catch {} };
 for (const id of ['metronome', 'countIn']) {
   $(id).checked = localStorage.getItem(`stimmfest.${id}`) === '1';
   $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).checked ? '1' : '0'); } catch {} };
@@ -875,12 +901,115 @@ for (const id of ['rangeLow', 'rangeHigh']) {
 fitVoiceRange();
 $('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
+
+// ---------- Chor-Aufnahme (nur auf diesem Gerät) ----------
+const minutes = t => `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, '0')}`;
+/** Stück in Aufnahme-Zeit umrechnen oder zurück; die Stelle wandert mit. */
+function applyRecording() {
+  const was = !!playing; pause();
+  const target = rec?.sync?.enabled && syncFits(rec.sync, baseScore) ? warpScore(baseScore, rec.sync) : baseScore;
+  const original = score.base ? score.map.score(position) : position;
+  position = target.base ? target.map.audio(original) : original;
+  score = target; score.clicks = score.bars.flatMap(b => b.clicks);
+  position = Math.max(0, Math.min(score.duration, position));
+  curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
+  $('seek').max = score.duration;
+  recUI();
+  if (was) return play(position, { countIn: false });
+}
+function recUI() {
+  const has = !!baseScore?.file;
+  $('recBox').hidden = !has;
+  $('recRow').hidden = !recOn();
+  $('tempo').disabled = recOn();
+  $('tempoText').textContent = recOn() ? 'wie Aufnahme' : `${$('tempo').value} %`;
+  $('recUse').disabled = !rec; $('recUse').checked = recOn();
+  $('recRealign').hidden = $('recRemove').hidden = !rec;
+  $('recAddText').textContent = rec ? 'Andere Aufnahme …' : 'Aufnahme hinzufügen';
+  if (!rec) { $('recText').textContent = has ? 'Keine Aufnahme zu diesem Stück.' : ''; return; }
+  const s = rec.sync, how = s.source === 'auto' ? 'automatisch zugeordnet' : 'Zuordnung aus der App';
+  $('recText').textContent = `„${rec.name}“${rec.buffer ? ` (${minutes(rec.buffer.duration)})` : ''}: ` +
+    (syncFits(s, baseScore) ? `${how}, ${s.measureCount} Takte, Stimmung ${s.tuningCents >= 0 ? '+' : '−'}${Math.abs(Math.round(s.tuningCents))} Cent.`
+      : `Die Zuordnung passt nicht mehr zu den Noten (${s.measureCount} statt ${baseScore.bars.length} Takte). Bitte „Neu zuordnen“.`);
+}
+/** Aufnahme entschlüsseln (einmal je Stück, beim ersten Gebrauch). */
+function recBuffer() {
+  if (!rec.ready) {
+    const r = rec;
+    r.ready = library.getRec(r.piece).then(e => decodeRecording(e.data)).then(b => { r.buffer = b; if (rec === r) recUI(); return b; });
+    r.ready.catch(e => log(`Aufnahme nicht lesbar: ${e.message}`));
+  }
+  return rec.ready;
+}
+async function loadRecording(piece) {
+  const e = await library.getRec(piece);
+  if (!e || baseScore?.file !== piece) return recUI();
+  rec = { piece, name: e.name, sync: e.sync, buffer: null, ready: null };
+  if (rec.sync.enabled) recBuffer();
+  log(`Chor-Aufnahme „${e.name}“, ${rec.sync.enabled ? 'eingeschaltet' : 'ausgeschaltet'}`);
+  applyRecording();
+}
+const muteVoices = on => { $('ownMute').checked = $('othersMute').checked = on; levels(); };
+async function realign(buffer) {
+  $('recText').textContent = 'Aufnahme wird den Noten zugeordnet …';
+  const sync = await alignRecording(buffer, baseScore);
+  log(`Aufnahme zugeordnet: ${sync.measureCount} Takte in ${sync.ms.map(x => (x / 1000).toFixed(1)).join(' + ')} s, Stimmung ${Math.round(sync.tuningCents)} Cent`);
+  delete sync.ms;
+  return sync;
+}
+$('recFile').onchange = guarded(async () => {
+  const files = [...$('recFile').files]; $('recFile').value = '';
+  if (!files.length || !baseScore?.file) return;
+  const piece = baseScore.file, json = files.find(f => /\.json$/i.test(f.name)), audio = files.find(f => f !== json);
+  let imported = null;
+  if (json) {
+    imported = JSON.parse(await json.text());
+    if (!syncFits(imported, baseScore)) throw new Error(`Die Zuordnung „${json.name}“ passt nicht zu diesen Noten (${imported.measureCount} statt ${baseScore.bars.length} Takte).`);
+    imported = { ...imported, manual: [...(imported.manual ?? [])], enabled: true, source: 'app' };
+  }
+  if (audio) {
+    $('recText').textContent = 'Aufnahme wird gelesen …';
+    const data = await audio.arrayBuffer(), buffer = await decodeRecording(data);
+    const sync = imported ?? await realign(buffer);
+    await library.saveRec({ piece, name: audio.name, data, sync });
+    if (baseScore?.file !== piece) return;
+    rec = { piece, name: audio.name, sync, buffer, ready: Promise.resolve(buffer) };
+    log(`Chor-Aufnahme „${audio.name}“: ${minutes(buffer.duration)}, ${imported ? 'Zuordnung aus der App übernommen' : 'automatisch zugeordnet'}`);
+  } else if (imported && rec) {
+    rec.sync = imported; await library.setRecSync(piece, imported);
+    log(`Zuordnung „${json.name}“ übernommen`);
+  } else throw new Error('Bitte die Aufnahme auswählen (die Zuordnung aus der App nur zusammen mit ihr).');
+  muteVoices(true);   // wie in der App: Notenstimmen stumm, zuschaltbar
+  applyRecording();
+});
+$('recUse').onchange = guarded(async () => {
+  rec.sync = { ...rec.sync, enabled: $('recUse').checked };
+  await library.setRecSync(rec.piece, rec.sync);
+  if (rec.sync.enabled) recBuffer();
+  muteVoices(rec.sync.enabled);
+  return applyRecording();
+});
+$('recRealign').onclick = guarded(async () => {
+  if (rec.sync.source !== 'auto' && syncFits(rec.sync, baseScore) && !confirm('Die übernommene Zuordnung durch eine automatische ersetzen?')) return;
+  const r = rec, buffer = await recBuffer();
+  r.sync = { ...await realign(buffer), enabled: r.sync.enabled || !syncFits(r.sync, baseScore) };
+  await library.setRecSync(r.piece, r.sync);
+  if (rec === r) return applyRecording();
+});
+$('recRemove').onclick = guarded(async () => {
+  if (!confirm(`Aufnahme „${rec.name}“ von diesem Gerät entfernen? Das Stück bleibt.`)) return;
+  await library.removeRec(rec.piece);
+  const was = recOn(); rec = null;
+  if (was) muteVoices(false);
+  return applyRecording();
+});
 // ---------- Gespeicherte Stücke mit Ordnern (IndexedDB, nur auf diesem Gerät) ----------
 // Stück: { name (Dateiname, eindeutig), folder ('' = oberste Ebene, sonst „A/B“), data, used }; Ordner: { path }
 const library = (() => {
   const db = new Promise((ok, fail) => {
-    const r = indexedDB.open('stimmfest', 2);
+    const r = indexedDB.open('stimmfest', 3);
     r.onupgradeneeded = () => {
+      if (!r.result.objectStoreNames.contains('aufnahmen')) r.result.createObjectStore('aufnahmen', { keyPath: 'piece' });
       if (!r.result.objectStoreNames.contains('stuecke')) r.result.createObjectStore('stuecke', { keyPath: 'name' });
       if (!r.result.objectStoreNames.contains('ordner')) r.result.createObjectStore('ordner', { keyPath: 'path' });
     };
@@ -896,12 +1025,20 @@ const library = (() => {
     save: async (file, folder = '') => { const data = await file.arrayBuffer(); return run('stuecke', 'readwrite', s => s.put({ name: file.name, folder, data, used: Date.now() })); },
     get: async name => { const e = await run('stuecke', 'readonly', s => s.get(name)); return new File([e.data], e.name); },
     touch: async name => { const e = await run('stuecke', 'readonly', s => s.get(name)); e.used = Date.now(); return run('stuecke', 'readwrite', s => s.put(e)); },
-    remove: name => run('stuecke', 'readwrite', s => s.delete(name)),
+    remove: name => run(['stuecke', 'aufnahmen'], 'readwrite', (s, a) => { s.delete(name); a.delete(name); }),
+    // Chor-Aufnahme je Stück: { piece, name, data (ArrayBuffer), sync }
+    getRec: piece => run('aufnahmen', 'readonly', a => a.get(piece)),
+    saveRec: entry => run('aufnahmen', 'readwrite', a => a.put(entry)),
+    setRecSync: async (piece, sync) => { const e = await run('aufnahmen', 'readonly', a => a.get(piece)); if (e) await run('aufnahmen', 'readwrite', a => a.put({ ...e, sync })); },
+    removeRec: piece => run('aufnahmen', 'readwrite', a => a.delete(piece)),
     list: async () => (await all('stuecke')).map(e => ({ name: e.name, folder: e.folder ?? '', used: e.used })),
     folders: async () => (await all('ordner')).map(f => f.path),
     addFolder: path => run('ordner', 'readwrite', s => s.put({ path })),
     move: async (name, folder) => { const e = await run('stuecke', 'readonly', s => s.get(name)); e.folder = folder; return run('stuecke', 'readwrite', s => s.put(e)); },
-    rename: async (name, to) => { const e = await run('stuecke', 'readonly', s => s.get(name)); return run('stuecke', 'readwrite', s => { s.delete(name); return s.put({ ...e, name: to }); }); },
+    rename: async (name, to) => {
+      const [e, r] = await run(['stuecke', 'aufnahmen'], 'readonly', (s, a) => { const x = s.get(name), y = a.get(name); return { get result() { return [x.result, y.result]; } }; });
+      return run(['stuecke', 'aufnahmen'], 'readwrite', (s, a) => { s.delete(name); s.put({ ...e, name: to }); if (r) { a.delete(name); a.put({ ...r, piece: to }); } });
+    },
     /** Ordner umbenennen oder verschieben: Pfad samt Unterordnern und Stücken ändern. */
     moveFolder: async (path, to) => {
       const [pieces, folders] = await Promise.all([all('stuecke'), all('ordner')]);
@@ -912,9 +1049,9 @@ const library = (() => {
     },
     removeFolder: async path => {
       const [pieces, folders] = await Promise.all([all('stuecke'), all('ordner')]);
-      return run(['stuecke', 'ordner'], 'readwrite', (s, o) => {
+      return run(['stuecke', 'ordner', 'aufnahmen'], 'readwrite', (s, o, a) => {
         for (const f of folders) if (inside(path, f.path)) o.delete(f.path);
-        for (const e of pieces) if (inside(path, e.folder ?? '')) s.delete(e.name);
+        for (const e of pieces) if (inside(path, e.folder ?? '')) { s.delete(e.name); a.delete(e.name); }
       });
     },
   };
@@ -927,6 +1064,7 @@ async function openPiece(name) {
   $('title').textContent = `„${shortName(name)}“ wird geladen …`;
   show(await loadScore(await library.get(name)));
   await library.touch(name);
+  await loadRecording(name);
 }
 /** Stückeliste: Ordnerweg oben, dann Unterordner und Stücke des aktuellen Ordners, je mit Aktionen. */
 async function fillLibrary() {
@@ -984,7 +1122,7 @@ async function libraryAction(isFolder, id, action) {
       // Einstellungen des Stücks mitnehmen
       const k = n => `stimmfest.stueck.${n}`, v = localStorage.getItem(k(id));
       if (v != null) { localStorage.setItem(k(name), v); localStorage.removeItem(k(id)); }
-      if (score?.file === id) { score.file = name; score.title = to; $('title').textContent = to; }
+      if (baseScore?.file === id) { for (const x of new Set([score, baseScore])) { x.file = name; x.title = to; } if (rec) rec.piece = name; $('title').textContent = to; }
     }
   } else if (action.startsWith('move:')) {
     const target = action.slice(5);
@@ -1021,7 +1159,7 @@ $('file').onchange = guarded(async () => {
   for (const f of files) {
     const s = await loadScore(f);
     await library.save(f, libFolder).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
-    if (f === files.at(-1)) { show(s); await library.touch(f.name); }
+    if (f === files.at(-1)) { show(s); await library.touch(f.name); await loadRecording(f.name); }
   }
   await fillLibrary();
   if (files.length === 1) $('libDialog').close();
@@ -1055,4 +1193,4 @@ show(demoScore());
 })().catch(e => log(`Gespeicherte Stücke nicht lesbar: ${e.message}`));
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
-export const debug = { get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
+export const debug = { get rec() { return rec; }, get mixRec() { return mixRec; }, library, get baseScore() { return baseScore; }, get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
