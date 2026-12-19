@@ -30,7 +30,7 @@ button.zoom { position:absolute; left:4px; min-height:0; width:28px; height:28px
 button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 #live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
-#error { color:#d70015; font-weight:600 }
+#error { color:#d70015; font-weight:600 } .dim { color:var(--dim); font-size:14px }
 </style>
 </head>
 <body>
@@ -81,7 +81,11 @@ pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-w
   <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>
   <label class="range">Bluetooth-Ausgleich <input id="extra" type="range" min="0" max="500" step="10" value="0"><span id="extraText">0 ms</span></label>
 </div>
-<label class="check"><input id="ec" type="checkbox"> Echounterdrückung (ohne Kopfhörer)</label>
+<div class="row">
+  <label>Kopfhörer <select id="phones"><option value="auto">automatisch erkennen</option><option value="ja">angeschlossen</option><option value="nein">keine</option></select></label>
+  <span id="phonesText" class="dim"></span>
+</div>
+<label class="check"><input id="ec" type="checkbox"> Echounterdrückung, wenn ohne Kopfhörer gesungen wird</label>
 <p id="ecHint" hidden>Ohne Kopfhörer bitte Echounterdrückung einschalten: Sonst kommt der Ton am iPhone aus der Hörmuschel, und tiefe Töne sind kaum zu hören.</p>
 <label class="check"><input id="call" type="checkbox" checked> Versuch: gleichmäßige Lautstärke bei Echounterdrückung</label>
 

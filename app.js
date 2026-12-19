@@ -115,6 +115,44 @@ function sessionType() {
   if (navigator.audioSession) navigator.audioSession.type = stream ? 'auto' : 'playback';
 }
 
+// ---------- Kopfhörer ----------
+// Mit Kopfhörern: Echounterdrückung aus, Ton in die Kopfhörer, Mikrofon des Geräts. Ohne: Echounterdrückung nach Wahl
+// (voreingestellt am iPhone an, sonst aus; laut User nimmt Android mit Echounterdrückung fast nichts auf).
+const BUILT_IN = /iphone|ipad|integriert|built-in|internal|macbook|imac/i;
+const SPEAKER = /lautsprecher|empfänger|hörmuschel|speaker|receiver|earpiece|integriert|built-in|internal/i;
+const isApple = /iPhone|iPad/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+const ecWanted = () => (localStorage.getItem('stimmfest.ec') ?? (isApple ? '1' : '0')) === '1';
+let phones = { on: false, name: '' };
+/** Kopfhörer erkennen: am Namen des Standard-Ausgangs (Safari nennt ihn nach der Mikrofon-Erlaubnis, z. B.
+ *  „Standard - Lautsprecher“), sonst an einem zusätzlichen Mikrofon (Headset), sonst an Bluetooth-typischer Verzögerung. */
+function detectPhones(devices) {
+  const named = d => d.label.replace(/^(standard|default)\s*-\s*/i, '').trim();
+  const output = devices.find(d => d.kind === 'audiooutput' && d.deviceId === 'default' && named(d));
+  if (output) return { on: !SPEAKER.test(named(output)), name: named(output), how: 'Ausgang' };
+  const headset = devices.find(d => d.kind === 'audioinput' && d.label && d.deviceId !== 'default' && !BUILT_IN.test(d.label));
+  if (headset) return { on: true, name: headset.label, how: 'Mikrofon' };
+  if (ctx?.outputLatency > 0.06) return { on: true, name: 'Bluetooth', how: 'Verzögerung' };
+  return { on: false, name: '', how: '' };
+}
+/** Stellt die Echounterdrückung passend ein; gibt zurück, ob sie sich geändert hat. */
+function applyPhones(devices) {
+  if (busy) return false;
+  const mode = $('phones').value, found = detectPhones(devices);
+  phones = mode === 'ja' ? { on: true, name: '' } : mode === 'nein' ? { on: false, name: '' } : found;
+  if (mode === 'auto' && found.how && (found.on !== lastPhones?.on || found.name !== lastPhones?.name)) log(`Kopfhörer: ${found.on ? `ja („${found.name}“, erkannt am ${found.how})` : `nein (Ausgang „${found.name}“)`}`);
+  lastPhones = found;
+  const want = phones.on ? false : ecWanted(), changed = $('ec').checked !== want;
+  $('ec').checked = want; $('ec').disabled = phones.on;
+  setText('phonesText', mode !== 'auto' ? '' : phones.on ? `Kopfhörer erkannt${phones.name && phones.name !== 'Bluetooth' ? ` („${phones.name}“)` : ''}: Echounterdrückung aus, Mikrofon des Geräts.` : found.how ? 'Keine Kopfhörer erkannt.' : 'Kopfhörer werden nach dem Einschalten des Mikrofons erkannt.');
+  $('ecHint').hidden = !stream || $('ec').checked || phones.on;
+  return changed;
+}
+let lastPhones = null, deviceTimer = null;
+navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  clearTimeout(deviceTimer);
+  deviceTimer = setTimeout(guarded(async () => { if (busy) return; if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); }), 600);
+});
+
 async function startMic() {
   take = null; $('save').disabled = true;
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
@@ -122,15 +160,21 @@ async function startMic() {
   if (navigator.audioSession) navigator.audioSession.type = 'auto';
   const open = deviceId => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
   const choice = $('input').value;
+  applyPhones(await navigator.mediaDevices.enumerateDevices());
   stream = await open(choice);
   // Gerätenamen gibt es erst nach der Erlaubnis
-  const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const inputs = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
+  if (applyPhones(devices)) {   // jetzt erst erkannt: mit passender Echounterdrückung neu öffnen
+    stream.getTracks().forEach(t => t.stop());
+    stream = await open(choice);
+  }
   // „automatisch“ ohne Echounterdrückung: eingebautes Mikrofon statt Headset. Safari nimmt sonst das Mikrofon von
   // Bluetooth-Kopfhörern (Telefonqualität bis 8 kHz, eigene Geräuschunterdrückung, am iPhone gemessen rund 30 dB
   // leiser). Wie in der App; der Ton bleibt dabei in den Kopfhörern (vom User am iPhone bestätigt).
-  const builtIn = inputs.find(d => /iphone|ipad|integriert|built-in|internal/i.test(d.label));
+  const builtIn = inputs.find(d => BUILT_IN.test(d.label));
   if (!choice && !$('ec').checked && builtIn && stream.getAudioTracks()[0]?.getSettings().deviceId !== builtIn.deviceId
-      && !/iphone|ipad|integriert|built-in|internal/i.test(stream.getAudioTracks()[0]?.label ?? '')) {
+      && !BUILT_IN.test(stream.getAudioTracks()[0]?.label ?? '')) {
     log(`Statt „${stream.getAudioTracks()[0]?.label}“ eingebautes Mikrofon „${builtIn.label}“`);
     stream.getTracks().forEach(t => t.stop());
     stream = await open(builtIn.deviceId);
@@ -160,7 +204,7 @@ async function startMic() {
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
   $('mic').textContent = 'Mikrofon ausschalten';
-  $('ecHint').hidden = $('ec').checked;
+  $('ecHint').hidden = $('ec').checked || phones.on;
   await route();
 }
 function stopMic() {
@@ -783,7 +827,9 @@ for (const id of ['metronome', 'countIn']) {
   $(id).checked = localStorage.getItem(`stimmfest.${id}`) === '1';
   $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).checked ? '1' : '0'); } catch {} };
 }
-$('ec').onchange = guarded(() => { if (stream) return startMic(); });
+$('ec').onchange = guarded(() => { try { localStorage.setItem('stimmfest.ec', $('ec').checked ? '1' : '0'); } catch {} if (stream) return startMic(); });
+$('phones').onchange = guarded(async () => { if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); });
+$('ec').checked = ecWanted();
 $('input').onchange = guarded(() => { if (stream) return startMic(); });
 $('extra').oninput = () => { $('extraText').textContent = `${$('extra').value} ms`; };
 $('fitOwn').onclick = () => fitOwnVoice();
