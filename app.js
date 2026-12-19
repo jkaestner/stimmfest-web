@@ -202,6 +202,7 @@ function levels() {
 
 let starting = false;
 async function play(from = position, { countIn = $('countIn').checked } = {}) {
+  stopPreview();
   // Erster Start lädt die Klaviertöne (am iPhone etwa 1 s): währenddessen sperren, sonst liefen bei
   // erneutem Tippen zwei Wiedergaben gegeneinander versetzt
   if (starting || playing) return;
@@ -538,7 +539,7 @@ function draw() {
   const lv = lyricVoice(), top = 22, bottom = lv != null ? 22 : 0, rollH = h - top - bottom;
   const row = rollH / (pitchHi - pitchLo), y = m => top + rollH - (m - pitchLo) * row;
   const lo = Math.ceil(pitchLo), hi = Math.floor(pitchHi);
-  view.row = row; view.rollH = rollH;
+  Object.assign(view, { row, rollH, x, y, top });
   g2.font = '12px system-ui'; g2.textBaseline = 'middle';
   // Zeilen wie Klaviertasten: schwarze Tasten leicht schattiert, unter jedem C eine Oktavlinie
   const BLACK = [1, 3, 6, 8, 10];
@@ -562,11 +563,11 @@ function draw() {
   score.voices.forEach((v, i) => {
     if (i === own) return;
     g2.fillStyle = '#8e8e93'; g2.globalAlpha = 0.3;
-    for (const n of v.notes) if (!n.clap && x(n.end) > 0 && x(n.start) < w) g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
+    for (const n of v.notes) if (!n.clap && x(n.end) > 0 && x(n.start) < w) g2.globalAlpha = n === preview?.note ? 0.9 : 0.3, g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
   });
   for (const n of score.voices[own].notes) {
     if (x(n.end) < 0 || x(n.start) > w) continue;
-    const sounding = n.start <= now && now < n.end, nx = x(n.start), nw = Math.max(2, (n.end - n.start) * scale - 1.5);
+    const sounding = (n.start <= now && now < n.end) || n === preview?.note, nx = x(n.start), nw = Math.max(2, (n.end - n.start) * scale - 1.5);
     if (n.clap) {   // Klatschen: Kreuz auf der Mittellinie
       const cy = top + rollH / 2; g2.strokeStyle = '#2f7de1'; g2.lineWidth = 2; g2.globalAlpha = sounding ? 1 : 0.65;
       g2.beginPath(); g2.moveTo(nx, cy - 6); g2.lineTo(nx + 12, cy + 6); g2.moveTo(nx + 12, cy - 6); g2.lineTo(nx, cy + 6); g2.stroke();
@@ -623,6 +624,47 @@ function draw() {
   } else if (!starting) setText('live', stream ? 'Mikrofon hört zu' : '');
 }
 
+// ---------- Antippen: Note vorspielen (wie in der App) ----------
+let preview = null;   // { note, gain, timer }
+/** Note unter dem Punkt: Fangbereich mindestens ±14 Punkte senkrecht, 6 waagrecht; eigene Stimme bevorzugt. */
+function noteUnder(px, py) {
+  if (!view?.x || py < view.top || py > view.top + view.rollH) return null;
+  const reachY = Math.max(view.row * 0.5, 14), othersMuted = $('othersMute').checked;
+  let best = null;
+  score.voices.forEach((v, i) => {
+    if (i !== own && othersMuted) return;
+    for (const n of v.notes) {
+      if (n.clap) continue;
+      const x0 = view.x(n.start), x1 = x0 + Math.max(2, (n.end - n.start) * scale - 1.5);
+      if (px < x0 - 6 || px > x1 + 6) continue;
+      const dy = Math.abs(py - view.y(n.midi));
+      if (dy > reachY) continue;
+      const d = dy + (px < x0 ? x0 - px : px > x1 ? px - x1 : 0) - (i === own ? 3 : 0);
+      if (!best || d < best.d) best = { n, d, voice: i };
+    }
+  });
+  return best;
+}
+async function previewAt(px, py) {
+  const hit = noteUnder(px, py);
+  if (!hit) return;
+  await ensureAudio(); await route();
+  stopPreview();
+  // Lautstärke der Stimme; ist die eigene stumm geschaltet, in normaler Lautstärke
+  const own_ = hit.voice === own, level = own_ ? ($('ownMute').checked ? 1 : $('ownVol').value / 100) : $('others').value / 100;
+  const gain = ctx.createGain(); gain.gain.value = 0.7 * Math.max(level, 0.05); gain.connect(out);
+  // So lang wie im aktuellen Tempo, aber kurz genug zum schnellen Durchtippen
+  const seconds = Math.min(2.5, Math.max(0.25, (hit.n.end - hit.n.start) / ($('tempo').value / 100)));
+  tone(hit.n, ctx.currentTime + 0.01, ctx.currentTime + 0.01 + seconds, gain);
+  preview = { note: hit.n, gain, timer: setTimeout(stopPreview, seconds * 1000 + 100) };
+}
+function stopPreview() {
+  if (!preview) return;
+  clearTimeout(preview.timer);
+  const g = preview.gain; g.gain.setTargetAtTime(0, ctx.currentTime, 0.02); setTimeout(() => g.disconnect(), 200);
+  preview = null;
+}
+
 // Gesten: ein Finger verschiebt (angehalten) oder zieht die Grenzen der Schleife, zwei Finger zoomen die Zeit
 const pointers = new Map();
 let drag = null, pinch = null;
@@ -638,14 +680,16 @@ canvas.onpointerdown = e => {
     const [p, q] = [...pointers.values()];
     pinch = { dx: Math.abs(p.clientX - q.clientX), dy: Math.abs(p.clientY - q.clientY), scale, lo: pitchLo, hi: pitchHi }; drag = null; return;
   }
-  const px = e.offsetX, near = t => Math.abs(px - (view.x0 + (t - view.now) * scale)) < 24;
+  const px = e.offsetX, x0 = e.clientX, y0 = e.clientY, near = t => Math.abs(px - (view.x0 + (t - view.now) * scale)) < 24;
   if (loop && e.offsetY < 60 && (near(loop.a) || near(loop.b))) drag = { handle: near(loop.a) && (!near(loop.b) || Math.abs(px - (view.x0 + (loop.a - view.now) * scale)) < Math.abs(px - (view.x0 + (loop.b - view.now) * scale))) ? 'a' : 'b' };
   else if (Math.abs(px - view.x0) < 24) drag = { line: true, x: e.clientX, playhead };
   else drag = { x: e.clientX, y: e.clientY, lo: pitchLo, hi: pitchHi };
+  if (drag) Object.assign(drag, { x0, y0 });
 };
 canvas.onpointermove = e => {
   if (!pointers.has(e.pointerId)) return;
   pointers.set(e.pointerId, e);
+  if (drag && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) > 6) drag.moved = true;
   if (pinch && pointers.size === 2) {
     // Waagrechter Fingerabstand zoomt die Zeit, senkrechter die Tonhöhe (wie in der App, unter 40 Punkten nicht)
     const [p, q] = [...pointers.values()], dx = Math.abs(p.clientX - q.clientX), dy = Math.abs(p.clientY - q.clientY);
@@ -670,6 +714,8 @@ canvas.onpointermove = e => {
 };
 canvas.onpointerup = canvas.onpointercancel = e => {
   pointers.delete(e.pointerId);
+  // Antippen ohne Bewegung bei stehender Wiedergabe: Ton der Note vorspielen
+  if (e.type === 'pointerup' && drag && !drag.moved && !drag.handle && !pinch && !playing && !busy) guarded(previewAt)(e.offsetX, e.offsetY);
   if (pointers.size < 2) pinch = null;
   if (drag?.handle && drag.moved && playing) guarded(restart)();
   if (drag?.resume) guarded(() => play(position, { countIn: false }))();
