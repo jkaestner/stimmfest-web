@@ -125,6 +125,16 @@ async function startMic() {
   stream = await open(choice);
   // Gerätenamen gibt es erst nach der Erlaubnis
   const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
+  // „automatisch“ ohne Echounterdrückung: eingebautes Mikrofon statt Headset. Safari nimmt sonst das Mikrofon von
+  // Bluetooth-Kopfhörern (Telefonqualität bis 8 kHz, eigene Geräuschunterdrückung, am iPhone gemessen rund 30 dB
+  // leiser). Wie in der App; der Ton bleibt dabei in den Kopfhörern (vom User am iPhone bestätigt).
+  const builtIn = inputs.find(d => /iphone|ipad|integriert|built-in|internal/i.test(d.label));
+  if (!choice && !$('ec').checked && builtIn && stream.getAudioTracks()[0]?.getSettings().deviceId !== builtIn.deviceId
+      && !/iphone|ipad|integriert|built-in|internal/i.test(stream.getAudioTracks()[0]?.label ?? '')) {
+    log(`Statt „${stream.getAudioTracks()[0]?.label}“ eingebautes Mikrofon „${builtIn.label}“`);
+    stream.getTracks().forEach(t => t.stop());
+    stream = await open(builtIn.deviceId);
+  }
   $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
   $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
   await ensureAudio();
