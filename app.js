@@ -8,7 +8,7 @@ const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
 const toMidi = f => 69 + 12 * Math.log2(f / 440);
 
 let score, own = 0, ctx, bus, mixOwn, mixOthers, mixClick, out, callSink, callPlayer, wave, stream, source, capture, worker;
-let clickSounds, clapSound;
+let clickSounds, clapSound, workletCtx = null;
 // Wiedergabe in Abschnitten („Durchgängen“): ohne Schleife einer bis zum Ende, mit Schleife je Durchgang einer.
 // playing = { rate, from, loop, segs: [{ at: AudioContext-Zeit, from, to: Stelle im Stück, … }] }
 let playing = null;
@@ -33,16 +33,48 @@ const dB = x => Math.round(20 * Math.log10(x + 1e-9));
 const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 
 // ---------- Audio ----------
+function createAudio() {
+  sessionType();
+  ctx = new AudioContext({ latencyHint: 'interactive' });
+  // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
+  const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
+  wave = ctx.createPeriodicWave(real, imag);
+  const c = ctx; c.onstatechange = () => { log(`Audio-Zustand: ${c.state}`); suspect = true; };
+}
+
+// Am iPhone (2026-12-19 nachgestellt): Nach etwa einer Minute in einer anderen App meldet die Audioumgebung
+// „running“, ihre Uhr steht aber still – kein Ton, keine Bewegung, keine Mikrofondaten, kein Fehler. Darum nach
+// jeder Rückkehr (und nach Gerätewechseln) prüfen, ob die Uhr läuft, und die Audioumgebung sonst neu aufbauen.
+let suspect = false, healing = null;
+async function clockRuns(ms = 300) { const t = ctx.currentTime; await sleep(ms); return ctx.currentTime > t + ms / 1000 * 0.3; }
+function healAudio(reason) {
+  if (!ctx) return;
+  return healing ??= (async () => {
+    try {
+      if (ctx.state !== 'running') await Promise.race([ctx.resume(), sleep(1000)]);
+      if (ctx.state === 'running' && await clockRuns()) return;
+      if (ctx.state !== 'running' && document.hidden) return;
+      log(`Audio-Uhr steht (${reason}, Zustand ${ctx.state}), Audio wird neu aufgebaut`);
+      const hadMic = !!stream;
+      if (playing) pause();
+      stopMic();
+      callPlayer?.pause(); callSink = callPlayer = null; out = null;
+      const old = ctx; old.onstatechange = null; old.close().catch(() => {});
+      createAudio();
+      suspect = false;
+      if (ctx.state !== 'running') await Promise.race([ctx.resume(), sleep(1000)]);
+      await route();
+      if (hadMic) await startMic();
+      log(`Audio neu: Zustand ${ctx.state}`);
+    } finally { healing = null; suspect = false; }
+  })();
+}
+
 async function ensureAudio() {
-  if (!ctx) {
-    sessionType();
-    ctx = new AudioContext({ latencyHint: 'interactive' });
-    // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
-    const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
-    wave = ctx.createPeriodicWave(real, imag);
-    ctx.onstatechange = () => log(`Audio-Zustand: ${ctx.state}`);
-  }
-  if (ctx.state !== 'running') await ctx.resume();
+  if (!ctx) createAudio();
+  else if (healing) await healing;
+  else if (suspect) await healAudio('nach Wechsel');
+  if (ctx.state !== 'running') await Promise.race([ctx.resume(), sleep(1500)]);
   if (!clickSounds) makeSounds();
   await (pianoReady ??= loadPiano());
 }
@@ -149,6 +181,7 @@ function applyPhones(devices) {
 }
 let lastPhones = null, deviceTimer = null;
 navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  suspect = true;
   clearTimeout(deviceTimer);
   deviceTimer = setTimeout(guarded(async () => { if (busy) return; if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); }), 600);
 });
@@ -182,8 +215,8 @@ async function startMic() {
   $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
   $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
   await ensureAudio();
+  if (workletCtx !== ctx) { await ctx.audioWorklet.addModule('capture-worklet.js'); workletCtx = ctx; }
   if (!worker) {
-    await ctx.audioWorklet.addModule('capture-worklet.js');
     worker = new Worker('pitch-worker.js');
     worker.onmessage = ({ data }) => onFrame(data);
     worker.onerror = e => fail(new Error(`Tonerkennung: ${e.message}`));
@@ -1007,6 +1040,8 @@ document.addEventListener('visibilitychange', () => {
     hidden = null;
     if (playing && ctx.state !== 'running') { pause(); log('Wiedergabe war unterbrochen, bitte neu starten'); }
   }
+  if (document.hidden) suspect = true;
+  else if (ctx && (stream || ctx.state === 'running')) guarded(() => healAudio('Rückkehr in die App'))();
 });
 
 log(navigator.userAgent);
