@@ -17,6 +17,7 @@ h1 { font-size:20px; margin:0 0 8px } h2 { font-size:17px; margin:24px 0 6px } p
 button,select,.file { font:inherit; min-height:44px; padding:8px 14px; border:1px solid var(--line); border-radius:10px; background:var(--box); color:var(--fg) }
 button.main { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600 }
 button:disabled { opacity:.45 }
+button.running, button.running:disabled { opacity:1; background:var(--accent); border-color:var(--accent); color:#fff }
 .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0 }
 .file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
 label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
