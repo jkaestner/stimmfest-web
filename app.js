@@ -183,6 +183,7 @@ function applyPhones(devices) {
   phones = mode === 'ja' ? { on: true, name: '' } : mode === 'nein' ? { on: false, name: '' } : found;
   if (mode === 'auto' && found.how && (found.on !== lastPhones?.on || found.name !== lastPhones?.name)) log(`Kopfhörer: ${found.on ? `ja („${found.name}“, erkannt am ${found.how})` : `nein (Ausgang „${found.name}“)`}`);
   lastPhones = found;
+  loadExtra();
   const want = phones.on ? false : ecWanted(), changed = $('ec').checked !== want;
   $('ec').checked = want; $('ec').disabled = phones.on;
   phonesLine(found.how);
@@ -297,7 +298,7 @@ function stopMic() {
 const extraDelay = () => $('extra').value / 1000;   // Bluetooth-Kopfhörer: meldet der Browser nicht
 const outputDelay = () => (ctx?.outputLatency || ctx?.baseLatency || 0) + extraDelay();
 const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
-const totalDelay = () => (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
+const totalDelay = () => btRecord()?.rt ?? (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
 const segEnd = s => s.at + (s.to - s.from) / playing.rate;
 /** Abschnitt zur Wiedergabe-Zeit t; vor seinem Anfang (Einzähler, Pause der Schleife) schon der nächste. */
 const segAt = t => playing.segs.find(s => t < segEnd(s)) ?? playing.segs.at(-1);
@@ -563,7 +564,7 @@ function onFrame(f) {
 }
 
 // ---------- Messungen ----------
-const LOCKED = ['latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
+const LOCKED = ['btMeasure', 'voiceBtn', 'latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
 async function measure(f) {
   if (busy) return;
   pause(); busy = true;
@@ -620,9 +621,53 @@ async function measureLatency() {
     }
     if (delays.length >= 3) {
       roundTrip[modeKey()] = median(delays);
+      if (!ec && !phones.on) try { localStorage.setItem('stimmfest.inputLatency', String(Math.max(0, median(delays) - (ctx.outputLatency || 0)))); } catch {}
       log(`Gesamtverzögerung ${modeKey()} Echounterdrückung: ${ms(median(delays))} (${delays.length}/6 erkannt, Streuung ${ms(Math.max(...delays) - Math.min(...delays))}); outputLatency gemeldet ${ms(ctx.outputLatency)}`);
     } else log(`Gesamtverzögerung ${modeKey()} Echounterdrückung: nicht messbar (${delays.length}/6 erkannt)${ec ? ' – normal, wenn die Unterdrückung gut arbeitet' : ' – Lautstärke erhöhen, Kopfhörer abziehen'}`);
   }
+}
+
+/** Bluetooth-Verzögerung: Gleittöne über die Kopfhörer, ein Ohrhörer liegt am Mikrofon des Geräts. Der Ausgleich ist
+ *  die Gesamtverzögerung minus der vom Browser gemeldeten Ausgabeverzögerung und der Eingangsverzögerung des Mikrofons
+ *  (am iPhone gemessen: Lautsprecher→Mikrofon 73 ms bei 10 ms gemeldet; per „Verzögerung messen“ ohne Kopfhörer genauer). */
+async function measureBluetooth() {
+  $('ec').checked = false;
+  setText('live', 'Ohrhörer ans Mikrofon unten halten, bitte still sein …');
+  await startMic(); await sleep(800);
+  if (!phones.on) log('Bluetooth-Messung: keine Kopfhörer erkannt, gemessen wird trotzdem');
+  const chirp = makeChirp(ctx.sampleRate), audio = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
+  audio.copyToChannel(chirp, 0);
+  const delays = [];
+  for (let k = 0; k < 8; k++) {
+    setText('live', `Ohrhörer ans Mikrofon unten halten, bitte still sein … ${k + 1}/8`);
+    rawTap = [];
+    const at = ctx.currentTime + 0.1, s = ctx.createBufferSource(), g = ctx.createGain();
+    g.gain.value = 0.8; s.buffer = audio; s.connect(g).connect(out); s.start(at);
+    await sleep(1400);
+    const blocks = rawTap; rawTap = null;
+    if (!blocks.length) continue;
+    const x = new Float32Array(blocks.reduce((n, b) => n + b.samples.length, 0));
+    let o = 0; for (const b of blocks) { x.set(b.samples, o); o += b.samples.length; }
+    const begin = blocks.at(-1).endTime - x.length / ctx.sampleRate;
+    const skip = Math.max(0, Math.round((at - begin) * ctx.sampleRate));
+    const hit = findChirp(x.subarray(skip), chirp);
+    if (hit.match > 0.25) delays.push(begin + (skip + hit.offset) / ctx.sampleRate - at);
+  }
+  const spread = delays.length ? Math.max(...delays) - Math.min(...delays) : 0;
+  if (delays.length < 4) {
+    log(`Bluetooth-Verzögerung: nicht messbar (${delays.length}/8 erkannt)`);
+    throw new Error('Bluetooth-Verzögerung nicht messbar: Ohrhörer näher ans Mikrofon unten halten, Lautstärke erhöhen und noch einmal messen.');
+  }
+  const rt = median(delays), input = inputLatency();
+  const extra = Math.round(Math.max(0, Math.min(500, (rt - (ctx.outputLatency || 0) - input) * 1000)) / 10) * 10;
+  log(`Bluetooth-Verzögerung: gesamt ${ms(rt)} (${delays.length}/8 erkannt, Streuung ${ms(spread)}), gemeldet ${ms(ctx.outputLatency)}, Eingang ${ms(input)} → Ausgleich ${extra} ms${phones.on ? ` für „${btKey()}“` : ''}`);
+  showExtra(extra);
+  storeExtra({ extra, rt });
+}
+/** Eingangsverzögerung des Mikrofons: aus „Verzögerung messen“ ohne Kopfhörer, sonst am iPhone gemessener Wert. */
+function inputLatency() {
+  const v = parseFloat(localStorage.getItem('stimmfest.inputLatency'));
+  return Number.isFinite(v) ? v : isApple ? 0.063 : 0.03;
 }
 
 async function measureEcho() {
@@ -977,7 +1022,31 @@ $('ec').onchange = guarded(() => { try { localStorage.setItem('stimmfest.ec', $(
 $('phones').onchange = guarded(async () => { if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); });
 $('ec').checked = ecWanted();
 $('input').onchange = guarded(() => { if (stream) return startMic(); });
-$('extra').oninput = () => { $('extraText').textContent = `${$('extra').value} ms`; };
+// Bluetooth-Ausgleich: je Ausgabegerät gespeichert (Name der Kopfhörer, sonst „Lautsprecher“); vor der Erkennung
+// gilt der zuletzt benutzte Wert. Gemessen wird zusätzlich die Gesamtverzögerung (für die Bewertung).
+const btKey = () => phones.on ? phones.name || 'Kopfhörer' : lastPhones?.how ? 'Lautsprecher' : null;
+function btStore() { try { return JSON.parse(localStorage.getItem('stimmfest.bt')) ?? { devices: {} }; } catch { return { devices: {} }; } }
+function btSave(st) { try { localStorage.setItem('stimmfest.bt', JSON.stringify(st)); } catch {} }
+function btRecord() { const k = btKey(); return k ? btStore().devices[k] : null; }
+function showExtra(v) { $('extra').value = v; $('extraText').textContent = `${$('extra').value} ms`; }
+let extraKey;
+function loadExtra() {
+  const k = btKey();
+  if (k === extraKey) return;
+  extraKey = k;
+  const st = btStore();
+  if (k) showExtra(st.devices[k]?.extra ?? (k === 'Lautsprecher' ? 0 : st.last ?? 0));
+  else showExtra(st.last ?? 0);
+}
+function storeExtra(record) {
+  const st = btStore(), k = btKey();
+  st.last = record.extra;
+  if (k) st.devices[k] = record;
+  btSave(st);
+}
+loadExtra();
+$('extra').oninput = () => { showExtra($('extra').value); storeExtra({ extra: +$('extra').value }); };
+$('btMeasure').onclick = guarded(() => measure(measureBluetooth));
 $('fitOwn').onclick = () => fitOwnVoice();
 $('fitRange').onclick = () => fitVoiceRange();
 for (const id of ['rangeLow', 'rangeHigh']) {

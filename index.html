@@ -142,11 +142,13 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
 <div class="row">
   <label>Mikrofon <select id="input"><option value="">automatisch</option></select></label>
   <label class="range">Bluetooth-Ausgleich <input id="extra" type="range" min="0" max="500" step="10" value="0"><span id="extraText">0 ms</span></label>
+  <button id="btMeasure">Messen</button>
 </div>
 <div class="row">
   <label>Kopfhörer <select id="phones"><option value="auto">automatisch erkennen</option><option value="ja">angeschlossen</option><option value="nein">keine</option></select></label>
   <span id="phonesText" class="dim"></span>
 </div>
+<p class="hint">Bluetooth-Ausgleich messen: Kopfhörer verbinden, einen Ohrhörer direkt an das Mikrofon unten am iPhone halten, „Messen“ tippen und still sein. Der Wert wird je Kopfhörer gespeichert.</p>
 <label class="check"><input id="ec" type="checkbox"> Echounterdrückung, wenn ohne Kopfhörer gesungen wird</label>
 <p id="ecHint" hidden>Ohne Kopfhörer bitte Echounterdrückung einschalten: Sonst kommt der Ton am iPhone aus der Hörmuschel, und tiefe Töne sind kaum zu hören.</p>
 <label class="check"><input id="call" type="checkbox" checked> Versuch: gleichmäßige Lautstärke bei Echounterdrückung</label>
