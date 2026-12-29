@@ -133,14 +133,21 @@ async function loadPiano() {
 }
 
 /**
- * Setzt den Ausgang. (Der Versuch mit dem „Telefonkanal“ gegen das Absenken bei Echounterdrückung knatterte am
- * iPhone und ist entfernt, 2026-12-29.)
+ * Wählt den Ausgang. iOS senkt bei Echounterdrückung „anderen“ Ton ab, sobald jemand singt. Wahlweise: Ton als
+ * MediaStream abspielen wie die Gegenseite eines Telefonats, dann zählt er nicht als „anderer“ Ton.
+ * Am iPhone des Users knattert das, wenn vorher normal ausgegeben wurde; darum nur auf Wunsch (gespeichert).
  */
 async function route() {
   if (!ctx) return;
-  callPlayer?.pause(); callSink = callPlayer = null;
-  if (out !== ctx.destination && out) log('Ausgabe: normal');
-  out = ctx.destination;
+  const call = !!stream && $('ec').checked && $('call').checked;
+  if (call && !callSink) {
+    callSink = ctx.createMediaStreamDestination();
+    callPlayer = new Audio(); callPlayer.srcObject = callSink.stream;
+  }
+  if (call) await callPlayer.play(); else callPlayer?.pause();
+  const target = call ? callSink : ctx.destination;
+  if (target !== out) log(`Ausgabe: ${call ? 'Telefonkanal' : 'normal'}`);
+  out = target;
   if (playing) { bus.disconnect(); bus.connect(out); }
 }
 
@@ -561,7 +568,7 @@ function onFrame(f) {
 }
 
 // ---------- Messungen ----------
-const LOCKED = ['btMeasure', 'voiceBtn', 'latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
+const LOCKED = ['btMeasure', 'voiceBtn', 'latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
 // Während einer Messung zeigt ihr Knopf „Messung läuft …“ mit Fortschritt, danach kurz das Ergebnis.
 let measuring = null;
 const progress = text => { if (measuring) measuring.b.textContent = `Messung läuft … ${text}`; };
@@ -1042,6 +1049,8 @@ for (const id of ['metronome', 'countIn']) {
   $(id).checked = localStorage.getItem(`stimmfest.${id}`) === '1';
   $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).checked ? '1' : '0'); } catch {} };
 }
+$('call').checked = localStorage.getItem('stimmfest.call') === '1';
+$('call').onchange = guarded(() => { localStorage.setItem('stimmfest.call', $('call').checked ? '1' : '0'); return route(); });
 $('ec').onchange = guarded(() => { try { localStorage.setItem('stimmfest.ec', $('ec').checked ? '1' : '0'); } catch {} if (stream) return startMic(); });
 $('phones').onchange = guarded(async () => { if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); });
 $('ec').checked = ecWanted();
