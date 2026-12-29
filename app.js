@@ -246,7 +246,7 @@ async function startMic() {
   track.onunmute = () => log('Mikrofon wieder aktiv');
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
-  $('mic').textContent = 'Mikrofon ausschalten';
+  micButton(true);
   $('ecHint').hidden = $('ec').checked || phones.on;
   await route();
 }
@@ -255,7 +255,7 @@ function stopMic() {
   source?.disconnect(); capture?.disconnect();
   stream = source = capture = null; lastFrame = null;
   sessionType();
-  $('mic').textContent = 'Mikrofon einschalten';
+  micButton(false);
   $('ecHint').hidden = true;
 }
 
@@ -865,6 +865,10 @@ function show(s) {
 }
 const restart = () => { if (playing) { pause(); return play(position, { countIn: false }); } };
 const jump = p => { const was = playing; pause(); position = Math.max(0, Math.min(endPos(), p)); if (was) return play(position, { countIn: false }); };
+function micButton(on) {
+  const t = on ? 'Mikrofon ausschalten' : 'Mikrofon einschalten', b = $('mic');
+  b.classList.toggle('micon', on); b.setAttribute('aria-label', t); b.title = t; b.setAttribute('aria-pressed', on);
+}
 $('mic').onclick = guarded(() => { if (!stream) return startMic(); stopMic(); return route(); });
 $('play').onclick = guarded(() => playing ? pause() : play());
 $('rewind').onclick = guarded(() => { curve = []; ratings.clear(); return jump(loop ? loop.a : 0); });
