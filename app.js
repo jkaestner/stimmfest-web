@@ -1040,13 +1040,14 @@ function closeSync() {
   if (!syncView) return;
   syncView.aligner?.close(); syncView = null;
   $('syncBox').hidden = true;
+  document.body.classList.remove('syncing');
   if (score) position = Math.min(position, score.duration);
 }
 $('recEdit').onclick = guarded(async () => {
   if (!recOn() || syncView) return;
   const v = syncView = { aligner: null, envelope: null, undo: [], selected: null, draft: null, status: 'Aufnahme wird ausgewertet …' };
-  $('syncBox').hidden = false; recUI();
-  $('roll').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  $('syncBox').hidden = false; document.body.classList.add('syncing'); recUI();
+  $('play').parentElement.scrollIntoView({ block: 'start', behavior: 'smooth' });
   try {
     const buffer = await recBuffer(), a = await createAligner(buffer);
     if (syncView !== v) { a.close(); return; }
