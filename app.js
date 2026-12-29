@@ -44,9 +44,11 @@ const dB = x => Math.round(20 * Math.log10(x + 1e-9));
 const ms = s => Number.isFinite(s) ? `${Math.round(s * 1000)} ms` : 'unbekannt';
 
 // ---------- Audio ----------
+let openingCall = false, ctxForCall = false;
 function createAudio() {
   sessionType();
   ctx = new AudioContext({ latencyHint: 'interactive' });
+  ctxForCall = openingCall;
   // Obertonreich, damit auch Basstöne über kleine Lautsprecher hörbar sind
   const real = new Float32Array(13), imag = Float32Array.from(real, (_, i) => i ? 1 / i : 0);
   wave = ctx.createPeriodicWave(real, imag);
@@ -69,7 +71,7 @@ function healAudio(reason) {
       const hadMic = !!stream;
       if (playing) pause();
       if (hadMic) stopMic();   // ein gerade startendes Mikrofon nicht abbrechen, es nimmt die neue Audioumgebung
-      callPlayer?.pause(); callSink = callPlayer = null; out = null;
+      dropCall(); out = null;
       const old = ctx; old.onstatechange = null; old.close().catch(() => {});
       createAudio();
       suspect = false;
@@ -136,6 +138,24 @@ async function loadPiano() {
  * Wählt den Ausgang. iOS senkt bei Echounterdrückung „anderen“ Ton ab, sobald jemand singt. Versuch: Ton als
  * MediaStream abspielen wie die Gegenseite eines Telefonats, dann zählt er hoffentlich nicht als „anderer“ Ton.
  */
+function dropCall() {
+  if (callPlayer) { callPlayer.pause(); callPlayer.srcObject = null; }
+  callSink?.stream.getTracks().forEach(t => t.stop());
+  callSink = callPlayer = null;
+}
+/**
+ * Am iPhone knattert der Telefonkanal, wenn die Audioumgebung schon vor dem Mikrofon (ohne Echounterdrückung)
+ * Ton ausgegeben hat (vom User gemeldet; nach Neustart der App ohne vorherigen Ton sauber). Darum vor dem
+ * Telefonkanal eine frische Audioumgebung, nachdem das Mikrofon mit Echounterdrückung offen ist.
+ */
+async function freshAudioForCall() {
+  log('Audio wird für den Telefonkanal neu aufgebaut');
+  if (playing) pause();
+  dropCall(); out = null;
+  const old = ctx; old.onstatechange = null; old.close().catch(() => {});
+  createAudio();
+  if (ctx.state !== 'running') await Promise.race([ctx.resume(), sleep(1000)]);
+}
 async function route() {
   if (!ctx) return;
   const call = !!stream && $('ec').checked && $('call').checked;
@@ -143,7 +163,7 @@ async function route() {
     callSink = ctx.createMediaStreamDestination();
     callPlayer = new Audio(); callPlayer.srcObject = callSink.stream;
   }
-  if (call) await callPlayer.play(); else callPlayer?.pause();
+  if (call) await callPlayer.play(); else { dropCall(); ctxForCall = false; }   // normal ausgegeben: vor dem nächsten Telefonkanal neu aufbauen
   const target = call ? callSink : ctx.destination;
   if (target !== out) log(`Ausgabe: ${call ? 'Telefonkanal' : 'normal'}`);
   out = target;
@@ -254,7 +274,12 @@ async function openMic(gen) {
   }
   $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
   $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
-  await ensureAudio();
+  openingCall = $('ec').checked && $('call').checked;
+  try {
+    if (ctx && openingCall && !ctxForCall && !healing) await freshAudioForCall();
+    if (stale()) return;
+    await ensureAudio();
+  } finally { openingCall = false; }
   if (workletCtx !== ctx) { await ctx.audioWorklet.addModule('capture-worklet.js'); workletCtx = ctx; }
   if (stale()) return;
   devices = await navigator.mediaDevices.enumerateDevices();
