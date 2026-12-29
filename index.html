@@ -34,6 +34,10 @@ body.syncing #roll { height:max(210px, 31.5vh) }
 button.zoom { position:absolute; left:4px; min-height:0; width:28px; height:28px; padding:0; border-radius:50%; font-size:14px; line-height:1; opacity:.9 }
 button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 #live:empty, #stats:empty { display:none }
+#sing { display:flex; align-items:center; gap:10px; font-weight:600; font-variant-numeric:tabular-nums; min-height:1.6em; white-space:nowrap }
+#singNote { flex:0 0 9.5em } #singDb { flex:0 0 4.2em; text-align:right; font-weight:400; color:var(--dim) }
+.meter { flex:0 1 120px; height:8px; border-radius:4px; background:var(--box); border:1px solid var(--line); overflow:hidden }
+#singBar { display:block; height:100%; width:0; background:var(--dim) } #singBar.tone { background:#34c759 }
 #live { font-variant-numeric:tabular-nums; font-weight:600; min-height:1.4em }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
@@ -100,6 +104,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   <label class="range"><span class="lab">Aufnahme</span><input id="recVol" type="range" min="0" max="100" value="80" aria-label="Lautstärke Aufnahme"></label>
   <label class="check"><input id="recMute" type="checkbox"> stumm</label>
 </div>
+<div id="sing" hidden><span id="singNote"></span><span class="meter" aria-hidden="true"><span id="singBar"></span></span><span id="singDb"></span></div>
 <div id="live"></div>
 <div id="stats"></div>
 <div class="row">

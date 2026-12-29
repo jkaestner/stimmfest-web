@@ -22,7 +22,7 @@ const endPos = () => syncView && rec?.buffer ? Math.max(score.duration, rec.buff
 // Wiedergabe in Abschnitten („Durchgängen“): ohne Schleife einer bis zum Ende, mit Schleife je Durchgang einer.
 // playing = { rate, from, loop, segs: [{ at: AudioContext-Zeit, from, to: Stelle im Stück, … }] }
 let playing = null;
-let position = 0, timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
+let meterDb = -120, position = 0, timer, curve = [], lastFrame = null, fresh = false, rawTap = null, busy = false;
 let loop = null;               // { a, b } in Sekunden, auf Taktgrenzen
 const ratings = new Map();     // Note der eigenen Stimme → { rating: 'good'|'close'|'off'|'none', cents }
 let lastSeg = null;
@@ -185,9 +185,15 @@ function applyPhones(devices) {
   lastPhones = found;
   const want = phones.on ? false : ecWanted(), changed = $('ec').checked !== want;
   $('ec').checked = want; $('ec').disabled = phones.on;
-  setText('phonesText', mode !== 'auto' ? '' : phones.on ? `Kopfhörer erkannt${phones.name && phones.name !== 'Bluetooth' ? ` („${phones.name}“)` : ''}: Echounterdrückung aus, Mikrofon des Geräts.` : found.how ? 'Keine Kopfhörer erkannt.' : 'Kopfhörer werden nach dem Einschalten des Mikrofons erkannt.');
+  phonesLine(found.how);
   $('ecHint').hidden = !stream || $('ec').checked || phones.on;
   return changed;
+}
+/** Zeile unter „Kopfhörer“: was erkannt wurde und welches Mikrofon wirklich aufnimmt. */
+function phonesLine(how = lastPhones?.how) {
+  const mode = $('phones').value, label = stream?.getAudioTracks()[0]?.label;
+  const mic = label ? ` Mikrofon: „${label}“.` : phones.on && !$('input').value ? ' Bei „automatisch“ nimmt das Mikrofon des Geräts auf.' : '';
+  setText('phonesText', mode !== 'auto' ? mic.trim() : phones.on ? `Kopfhörer erkannt${phones.name && phones.name !== 'Bluetooth' ? ` („${phones.name}“)` : ''}: Echounterdrückung aus.${mic}` : (how ? 'Keine Kopfhörer erkannt.' : 'Kopfhörer werden nach dem Einschalten des Mikrofons erkannt.') + mic);
 }
 let lastPhones = null, deviceTimer = null;
 navigator.mediaDevices?.addEventListener?.('devicechange', () => {
@@ -273,7 +279,7 @@ async function openMic(gen) {
   track.onunmute = () => log('Mikrofon wieder aktiv');
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
-  micButton(true);
+  micButton(true); phonesLine();
   $('ecHint').hidden = $('ec').checked || phones.on;
   await route();
 }
@@ -281,9 +287,9 @@ function stopMic() {
   micGen++; micStarting = false;
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
   source?.disconnect(); capture?.disconnect();
-  stream = source = capture = null; lastFrame = null;
+  stream = source = capture = null; lastFrame = null; meterDb = -120;
   sessionType();
-  micButton(false);
+  micButton(false); phonesLine();
   $('ecHint').hidden = true;
 }
 
@@ -534,6 +540,8 @@ function onFrame(f) {
   listeners.forEach(l => l(f));
   if (!stream) return;
   lastFrame = f;
+  const db = 20 * Math.log10(f.level + 1e-9);
+  meterDb = Math.max(db, meterDb - 0.6);   // fällt um 30 dB/s ab, damit die Anzeige nicht flackert
   if (!playing || busy) return;
   const t = f.time - totalDelay(), s = segAt(t), p = s.from + (t - s.at) * playing.rate;
   if (p < s.from || p > s.to) return;
@@ -767,12 +775,18 @@ function drawRoll() {
   if (!seeking) $('seek').value = Math.max(0, Math.min(endPos(), now));
   const all = [...ratings.values()], good = all.filter(r => r.rating === 'good').length, close = all.filter(r => r.rating === 'close').length;
   setText('stats', all.length ? `Bewertet ${all.length} Noten: ${good} getroffen, ${close} knapp, ${all.length - good - close} daneben oder nicht gesungen` : '');
-  if (busy) return;
-  if (lastFrame?.frequency) {
-    const m = toMidi(lastFrame.frequency), r = Math.round(m), c = Math.round(100 * (m - r));
-    setText('live', `Gesungen: ${noteName(r)} ${c >= 0 ? '+' : '−'}${Math.abs(c)} Cent`);
-    g2.fillStyle = fg; g2.beginPath(); g2.arc(x0, y(m), 4, 0, 7); g2.fill();
-  } else if (!starting) setText('live', stream ? 'Mikrofon hört zu' : '');
+  if (busy) { $('sing').hidden = true; return; }
+  $('sing').hidden = !stream;
+  if (!starting) setText('live', '');
+  if (!stream) return;
+  // Erkannter Ton und Pegel; Pegel in fester Breite, damit er nicht springt
+  const tone = !!lastFrame?.frequency, shownDb = lastFrame ? Math.max(-99, Math.round(meterDb)) : null;
+  setText('singNote', tone ? `Gesungen: ${noteName(Math.round(toMidi(lastFrame.frequency)))}` : 'Mikrofon hört zu');
+  setText('singDb', shownDb == null ? '' : `${shownDb < 0 ? '−' : ''}${Math.abs(shownDb)} dB`);
+  const meterBar = $('singBar'), width = `${Math.round(Math.max(0, Math.min(1, (meterDb + 70) / 60)) * 100)}%`;
+  if (meterBar.style.width !== width) meterBar.style.width = width;
+  meterBar.classList.toggle('tone', tone);
+  if (tone) { g2.fillStyle = fg; g2.beginPath(); g2.arc(x0, y(toMidi(lastFrame.frequency)), 4, 0, 7); g2.fill(); }
 }
 
 // ---------- Antippen: Note vorspielen (wie in der App) ----------
