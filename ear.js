@@ -60,7 +60,9 @@ export function initEar(api) {
     clearTimeout(timer); timer = null; silence();
     api.listeners.delete(receive);
     phase = 'idle'; target = null; sung = null; ignoreUntil = Infinity;
-    if (startedMic) { startedMic = false; api.stopMic(); }
+    // Wie beim Mikrofon-Knopf: danach die Ausgabe neu einstellen. Sonst bleibt am iPhone der Telefonkanal der
+    // Echounterdrückung ohne Mikrofon hängen und knattert, bis die App geschlossen wird (vom User gehört).
+    if (startedMic) { startedMic = false; api.stopMic(); api.guarded(api.route)(); }
     render();
   }
   function skip() {
