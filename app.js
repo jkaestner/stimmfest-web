@@ -1,4 +1,5 @@
 import { loadScore, demoScore } from './score.js';
+import { initEar } from './ear.js';
 import { decodeRecording, alignRecording, createAligner, syncFits, warpScore } from './recording.js';
 
 const $ = id => document.getElementById(id);
@@ -1083,9 +1084,28 @@ for (const id of ['rangeLow', 'rangeHigh']) {
   const keep = { rangeLow: 40, rangeHigh: 65 }[id];   // wie in der App: E2–F4
   $(id).replaceChildren(...Array.from({ length: 61 }, (_, i) => new Option(noteName(i + 28), i + 28)));
   $(id).value = localStorage.getItem(`stimmfest.${id}`) ?? keep;
-  $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).value); } catch {} fitVoiceRange(); };
+  $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).value); } catch {} fitVoiceRange(); ear?.render(); };
 }
 fitVoiceRange();
+function setVoiceRange(lo, hi) {
+  for (const [id, v] of [['rangeLow', lo], ['rangeHigh', hi]]) { $(id).value = v; try { localStorage.setItem(`stimmfest.${id}`, v); } catch {} }
+  fitVoiceRange();
+}
+
+// ---------- Hörübung (eigene Ansicht, teilt Audio, Mikrofon und Einstellungen) ----------
+let ear = null;
+ear = initEar({ $, noteName, toMidi, listeners, tone: (n, at, end, dest) => tone(n, at, end, dest), guarded,
+  ctx: () => ctx, out: () => out, ensureAudio, route, startMic, stopMic, micOn: () => !!stream, pauseScore: () => { if (playing) pause(); },
+  totalDelay: () => totalDelay(), voiceRange, setVoiceRange });
+function showTab(earTab) {
+  if (!earTab && ear.running()) ear.stop();
+  if (earTab) { if (playing) pause(); closeSync(); }
+  $('scoreView').hidden = earTab; $('earView').hidden = !earTab;
+  $('tabScore').classList.toggle('on', !earTab); $('tabEar').classList.toggle('on', earTab);
+  if (earTab) ear.render();
+}
+$('tabScore').onclick = () => showTab(false);
+$('tabEar').onclick = () => showTab(true);
 $('save').onclick = guarded(saveTake);
 $('call').onchange = guarded(route);
 

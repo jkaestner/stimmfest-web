@@ -43,6 +43,29 @@ button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
 [hidden] { display:none !important }
+.seg { display:inline-flex; border:1px solid var(--line); border-radius:10px; overflow:hidden }
+.seg button { border:none; border-radius:0; min-height:36px; padding:6px 12px } .seg button + button { border-left:1px solid var(--line) }
+.seg button.on { background:var(--accent); color:#fff }
+.seg.wide { display:flex; width:100%; margin-top:10px } .seg.wide button { flex:1; font-size:14px; padding:6px 4px }
+#tabs button { min-height:34px; font-size:15px }
+.row.two button { flex:1 } .row.center { justify-content:center }
+button.wide { width:100%; margin-top:10px } button.main.stop { background:#d70015; border-color:#d70015 }
+#earView button.on { background:var(--accent); border-color:var(--accent); color:#fff }
+#earBox { background:var(--box); border-radius:14px; padding:12px; min-height:300px; text-align:center; display:flex; flex-direction:column; justify-content:center }
+#earBox p { margin:8px auto; max-width:420px }
+.earTop { display:flex; justify-content:center; align-items:center; gap:16px }
+#earRing { width:96px; height:96px; border:none; border-radius:0; touch-action:auto } #earStaff { width:200px; height:150px; border:none; border-radius:0; touch-action:auto }
+#earHead { font-size:19px; min-height:2.6em; display:flex; align-items:center; justify-content:center; font-variant-numeric:tabular-nums }
+#earHelp { font-size:24px; font-weight:700; min-height:1.5em; color:var(--accent) }
+#earSung { color:var(--dim); min-height:1.4em } #earScore { color:var(--dim); font-size:14px } #earMiss { color:#ff9500; font-size:14px; min-height:1.3em }
+#earKeys { position:relative; height:96px; margin-top:8px; user-select:none; -webkit-user-select:none }
+.wkey { position:absolute; top:0; height:84px; background:#fff; border:0.7px solid rgba(0,0,0,.35); border-radius:0 0 4px 4px; box-sizing:border-box }
+.wkey.sing { background:color-mix(in srgb, var(--accent) 35%, #fff) } .wkey.play { background:color-mix(in srgb, var(--accent) 12%, #fff) }
+.bkey { position:absolute; top:0; height:50px; background:#1f1f1f; border-radius:0 0 3px 3px; z-index:1 }
+.bkey.sing { background:#4d4d4d } .bkey.play { background:#333 }
+.wkey .lab { position:absolute; bottom:3px; left:0; right:0; text-align:center; font-size:8px; color:rgba(0,0,0,.7) } .wkey .lab.bound { font-weight:700 }
+.wkey .kdot { position:absolute; bottom:-11px; left:50%; width:7px; height:7px; margin-left:-3.5px; border-radius:50% }
+
 .mixer { margin:6px 0 } .mixer .row { margin:0; gap:4px 8px } .mixer label.check { min-height:34px }
 .dot { display:inline-block; width:12px; height:12px; border-radius:50%; margin-right:6px; vertical-align:-1px; flex:none }
 #voiceBtn { display:inline-flex; align-items:center }
@@ -59,8 +82,9 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
 </style>
 </head>
 <body>
-<h1>Stimmfest</h1>
+<div class="row between"><h1>Stimmfest</h1><div class="seg" id="tabs"><button id="tabScore" class="on">Chorsatz</button><button id="tabEar">Hörübung</button></div></div>
 <div id="error" role="alert"></div>
+<div id="scoreView">
 <div class="row">
   <button id="libOpen">Stücke …</button>
   <strong id="title" class="title"></strong>
@@ -136,6 +160,35 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
 </div>
 <div class="row"><button id="recEdit">Zuordnung korrigieren …</button><button id="recRealign">Neu zuordnen</button><button id="recRemove">Aufnahme entfernen</button></div>
 <details><summary>Hinweise zur Aufnahme</summary><p class="hint">MP3, M4A oder WAV, etwa von einer Chorprobe. Sie wird automatisch den Takten zugeordnet; Pianorolle, Liedtext, Metronom, Schleife und Bewertung folgen dann der Aufnahme, das Tempo ist das der Aufnahme. Eine Zuordnung aus der App („….abgleich.json“) kann zusammen mit der Aufnahme ausgewählt werden und wird übernommen. Die Aufnahme bleibt nur auf diesem Gerät.</p></details>
+</div>
+
+</div>
+
+<div id="earView" hidden>
+<h2 id="earTitle">Hörübung</h2>
+<div class="row"><span class="dim">Hilfsmittel</span><button id="earName">Tonname</button><button id="earTone" hidden>Klavierton</button><button id="earDir">Hinweis</button></div>
+<div id="earBox">
+  <div id="earIdle">
+    <div class="seg" id="earMode"><button data-mode="hearing">Hören</button><button data-mode="reading">Vom Blatt</button></div>
+    <div class="row center"><select id="earClef" aria-label="Notenschlüssel"></select></div>
+    <p id="earIntro"></p>
+    <p class="hint">Liegt ein Ton außerhalb deines Singbereichs, tippe „Zu hoch“ bzw. „Zu tief“ – je schneller, desto mehr Punkte. Wie lange du vor dem Singen überlegst, ist egal – je länger du suchst, bis du ihn triffst, desto weniger Punkte. Unsichere Töne kommen öfter, bis alle sicher sind.</p>
+  </div>
+  <div id="earRun" hidden>
+    <div class="earTop"><canvas id="earRing"></canvas><canvas id="earStaff"></canvas></div>
+    <div id="earHead"></div>
+    <div id="earHelp"></div>
+    <div id="earSung"></div>
+    <div id="earScore"></div>
+    <div id="earMiss"></div>
+  </div>
+</div>
+<div class="row two"><button id="earLow">↧ Zu tief</button><button id="earHigh">↥ Zu hoch</button></div>
+<div class="row two"><button id="earReplay">🔊 Nochmal</button><button id="earSkip">⏭ Überspringen</button></div>
+<div class="seg wide"><button id="earEditSing"></button><button id="earEditPlay"></button></div>
+<div id="earKeys"></div>
+<p id="earKeysHint" class="hint"></p>
+<button id="earStart" class="main wide">Start</button>
 </div>
 
 <h2>Einstellungen</h2>
