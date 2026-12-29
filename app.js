@@ -1,5 +1,5 @@
 import { loadScore, demoScore } from './score.js';
-import { decodeRecording, alignRecording, syncFits, warpScore } from './recording.js';
+import { decodeRecording, alignRecording, createAligner, syncFits, warpScore } from './recording.js';
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -15,6 +15,10 @@ let clickSounds, clapSound, workletCtx = null;
 let baseScore = null, rec = null, mixRec = null;
 const recOn = () => !!score?.base;
 const tempoRate = () => recOn() ? 1 : $('tempo').value / 100;
+// Korrekturansicht „Aufnahme zuordnen“: { aligner, envelope, undo: [], selected, draft, status, token }
+let syncView = null;
+/** Ende der Zeitleiste: beim Zuordnen bis zum Ende der Aufnahme (Applaus abschneiden), sonst Ende der Noten. */
+const endPos = () => syncView && rec?.buffer ? Math.max(score.duration, rec.buffer.duration) : score.duration;
 // Wiedergabe in Abschnitten („Durchgängen“): ohne Schleife einer bis zum Ende, mit Schleife je Durchgang einer.
 // playing = { rate, from, loop, segs: [{ at: AudioContext-Zeit, from, to: Stelle im Stück, … }] }
 let playing = null;
@@ -325,7 +329,7 @@ async function play(from = position, { countIn = $('countIn').checked } = {}) {
     const audio = ctx.currentTime - clock.audio, wall = (performance.now() - clock.wall) / 1000;
     if (Math.abs(audio - wall) > 0.1) log(`Audio-Uhr: ${audio.toFixed(2)} s in ${wall.toFixed(2)} s (${ctx.state})`);
   }, 2000);
-  if (from >= score.duration - 0.05) from = 0;
+  if (from >= endPos() - 0.05) from = 0;
   if (loop && (from < loop.a - 1e-3 || from >= loop.b - 0.05)) from = loop.a;
   bus = ctx.createGain(); mixOwn = ctx.createGain(); mixOthers = ctx.createGain(); mixClick = ctx.createGain();
   mixClick.gain.value = 0.5;
@@ -336,7 +340,7 @@ async function play(from = position, { countIn = $('countIn').checked } = {}) {
   playing = { rate, from, loop: loop && { ...loop }, segs: [], recs: [] };
   levels();
   const at = ctx.currentTime + 0.15 + (lead ? lead.length / rate : 0);
-  addSeg(at, from, playing.loop ? playing.loop.b : score.duration);
+  addSeg(at, from, playing.loop ? playing.loop.b : endPos());
   if (lead) leadClicks(at, lead);
   curve = curve.filter(p => p.position < from);
   for (const n of [...ratings.keys()]) if (n.start >= from - 0.01) ratings.delete(n);
@@ -374,7 +378,7 @@ function schedule() {
   const heard = now - totalDelay();
   for (const s of playing.segs) rateUpTo(s, s.from + (heard - s.at) * rate);
   if (playing.segs.length > 4) playing.segs.splice(0, playing.segs.length - 4);
-  if (!L && positionAt(now - outputDelay()) > score.duration) { pause(); position = 0; }
+  if (!L && positionAt(now - outputDelay()) > endPos()) { pause(); position = 0; }
 }
 
 // ---------- Bewertung je Note (wie in der App: ±30 Cent gut, ±60 knapp, 60 % der Messungen) ----------
@@ -424,7 +428,7 @@ function pause() {
   if (!playing) return;
   const t = ctx.currentTime - outputDelay(), s = segAt(t);
   // In Einzähler oder Pause der Schleife: an den Anfang des Abschnitts
-  position = Math.min(score.duration, Math.max(0, s.from, s.from + (t - s.at) * playing.rate));
+  position = Math.min(endPos(), Math.max(0, s.from, s.from + (t - s.at) * playing.rate));
   if (loop && position >= loop.b - 0.05) position = loop.a;
   for (const r of playing.recs) try { r.stop(ctx.currentTime + 0.05); } catch {}
   clearInterval(timer); playing = null;
@@ -639,6 +643,9 @@ function lyricVoice() {
 function draw() {
   requestAnimationFrame(draw);
   if (!score) return;
+  try { drawRoll(); drawSync(); } catch (e) { console.error(e); }
+}
+function drawRoll() {
   const w = canvas.clientWidth, h = canvas.clientHeight, d = devicePixelRatio || 1;
   if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) { canvas.width = Math.round(w * d); canvas.height = Math.round(h * d); }
   g2.setTransform(d, 0, 0, d, 0, 0); g2.clearRect(0, 0, w, h);
@@ -662,6 +669,12 @@ function draw() {
   if (loop) {
     g2.fillStyle = accent; g2.globalAlpha = 0.12; g2.fillRect(x(loop.a), 0, (loop.b - loop.a) * scale, h);
     g2.globalAlpha = 1; for (const t of [loop.a, loop.b]) g2.fillRect(x(t) - 5, 0, 10, 22);
+  }
+  // Pausen der Aufnahme (dort warten die Noten): lila
+  if (score.base) for (const p of (syncView?.draft ?? rec.sync).pauses ?? []) {
+    if (x(p.end) < 0 || x(p.start) > w) continue;
+    g2.fillStyle = PAUSE_COLOR; g2.globalAlpha = 0.12; g2.fillRect(x(p.start), top, (p.end - p.start) * scale, rollH);
+    g2.globalAlpha = 0.8; g2.fillRect(x(p.start), top, 2, rollH); g2.fillRect(x(p.end) - 2, top, 2, rollH); g2.globalAlpha = 1;
   }
   // Takt- und Schlaglinien
   for (const b of score.bars) {
@@ -723,7 +736,7 @@ function draw() {
   // Transport und Bewertung
   const bar = barAt(Math.max(0, now));
   setText('barText', `Takt ${bar.number} / ${score.bars.at(-1).number}`);
-  if (!seeking) $('seek').value = Math.max(0, Math.min(score.duration, now));
+  if (!seeking) $('seek').value = Math.max(0, Math.min(endPos(), now));
   const all = [...ratings.values()], good = all.filter(r => r.rating === 'good').length, close = all.filter(r => r.rating === 'close').length;
   setText('stats', all.length ? `Bewertet ${all.length} Noten: ${good} getroffen, ${close} knapp, ${all.length - good - close} daneben oder nicht gesungen` : '');
   if (busy) return;
@@ -819,7 +832,7 @@ canvas.onpointermove = e => {
     // Senkrecht: Tonhöhe verschieben; waagrecht: spulen (läuft die Wiedergabe, hält sie dafür an)
     setPitchView((drag.lo + drag.hi) / 2 + (e.clientY - drag.y) / view.row, drag.hi - drag.lo);
     if (drag.position == null && Math.abs(e.clientX - drag.x) > 4) { drag.resume = !!playing; pause(); drag.position = position; drag.x = e.clientX; }
-    if (drag.position != null) position = Math.min(score.duration, Math.max(0, drag.position - (e.clientX - drag.x) / scale));
+    if (drag.position != null) position = Math.min(endPos(), Math.max(0, drag.position - (e.clientX - drag.x) / scale));
   }
 };
 canvas.onpointerup = canvas.onpointercancel = e => {
@@ -837,7 +850,7 @@ canvas.onpointerup = canvas.onpointercancel = e => {
 const pieceKey = () => `stimmfest.stueck.${score.file ?? score.title}`;
 function savePiece() { try { localStorage.setItem(pieceKey(), JSON.stringify({ voice: score.voices[own].label, tempo: +$('tempo').value })); } catch {} }
 function show(s) {
-  pause(); score = baseScore = s; rec = null; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
+  pause(); closeSync(); score = baseScore = s; rec = null; position = 0; curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
   s.clicks = s.bars.flatMap(b => b.clicks);
   if ($('rangeLow').options.length) fitVoiceRange();
   let saved = {}; try { saved = JSON.parse(localStorage.getItem(pieceKey())) ?? {}; } catch {}
@@ -851,7 +864,7 @@ function show(s) {
   recUI();
 }
 const restart = () => { if (playing) { pause(); return play(position, { countIn: false }); } };
-const jump = p => { const was = playing; pause(); position = Math.max(0, Math.min(score.duration, p)); if (was) return play(position, { countIn: false }); };
+const jump = p => { const was = playing; pause(); position = Math.max(0, Math.min(endPos(), p)); if (was) return play(position, { countIn: false }); };
 $('mic').onclick = guarded(() => { if (!stream) return startMic(); stopMic(); return route(); });
 $('play').onclick = guarded(() => playing ? pause() : play());
 $('rewind').onclick = guarded(() => { curve = []; ratings.clear(); return jump(loop ? loop.a : 0); });
@@ -905,15 +918,20 @@ $('call').onchange = guarded(route);
 // ---------- Chor-Aufnahme (nur auf diesem Gerät) ----------
 const minutes = t => `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, '0')}`;
 /** Stück in Aufnahme-Zeit umrechnen oder zurück; die Stelle wandert mit. */
-function applyRecording() {
+function applyRecording({ keepAudio = false } = {}) {
   const was = !!playing; pause();
   const target = rec?.sync?.enabled && syncFits(rec.sync, baseScore) ? warpScore(baseScore, rec.sync) : baseScore;
-  const original = score.base ? score.map.score(position) : position;
-  position = target.base ? target.map.audio(original) : original;
+  // Beim Korrigieren bleibt die Stelle in der Aufnahme, sonst die Stelle in den Noten
+  if (!(keepAudio && score.base && target.base)) {
+    const original = score.base ? score.map.score(position) : position;
+    position = target.base ? target.map.audio(original) : original;
+  }
   score = target; score.clicks = score.bars.flatMap(b => b.clicks);
-  position = Math.max(0, Math.min(score.duration, position));
-  curve = []; ratings.clear(); loop = null; $('loop').classList.remove('on');
-  $('seek').max = score.duration;
+  if (!target.base) closeSync();
+  position = Math.max(0, Math.min(endPos(), position));
+  curve = []; ratings.clear();
+  if (!keepAudio) { loop = null; $('loop').classList.remove('on'); }
+  $('seek').max = endPos();
   recUI();
   if (was) return play(position, { countIn: false });
 }
@@ -925,9 +943,11 @@ function recUI() {
   $('tempoText').textContent = recOn() ? 'wie Aufnahme' : `${$('tempo').value} %`;
   $('recUse').disabled = !rec; $('recUse').checked = recOn();
   $('recRealign').hidden = $('recRemove').hidden = !rec;
+  $('recEdit').hidden = !recOn() || !!syncView;
+  syncUI();
   $('recAddText').textContent = rec ? 'Andere Aufnahme …' : 'Aufnahme hinzufügen';
   if (!rec) { $('recText').textContent = has ? 'Keine Aufnahme zu diesem Stück.' : ''; return; }
-  const s = rec.sync, how = s.source === 'auto' ? 'automatisch zugeordnet' : 'Zuordnung aus der App';
+  const s = rec.sync, how = { auto: 'automatisch zugeordnet', app: 'Zuordnung aus der App', edited: 'von Hand korrigiert' }[s.source] ?? 'zugeordnet';
   $('recText').textContent = `„${rec.name}“${rec.buffer ? ` (${minutes(rec.buffer.duration)})` : ''}: ` +
     (syncFits(s, baseScore) ? `${how}, ${s.measureCount} Takte, Stimmung ${s.tuningCents >= 0 ? '+' : '−'}${Math.abs(Math.round(s.tuningCents))} Cent.`
       : `Die Zuordnung passt nicht mehr zu den Noten (${s.measureCount} statt ${baseScore.bars.length} Takte). Bitte „Neu zuordnen“.`);
@@ -950,9 +970,12 @@ async function loadRecording(piece) {
   applyRecording();
 }
 const muteVoices = on => { $('ownMute').checked = $('othersMute').checked = on; levels(); };
-async function realign(buffer) {
+async function realign(buffer, old = null) {
   $('recText').textContent = 'Aufnahme wird den Noten zugeordnet …';
-  const sync = await alignRecording(buffer, baseScore);
+  const sync = await alignRecording(buffer, baseScore, keptOf(old));
+  if (old?.trimStart != null) sync.trimStart = old.trimStart;
+  if (old?.trimEnd != null) sync.trimEnd = old.trimEnd;
+  if (old?.pauses?.length) sync.pauses = old.pauses;
   log(`Aufnahme zugeordnet: ${sync.measureCount} Takte in ${sync.ms.map(x => (x / 1000).toFixed(1)).join(' + ')} s, Stimmung ${Math.round(sync.tuningCents)} Cent`);
   delete sync.ms;
   return sync;
@@ -990,9 +1013,10 @@ $('recUse').onchange = guarded(async () => {
   return applyRecording();
 });
 $('recRealign').onclick = guarded(async () => {
-  if (rec.sync.source !== 'auto' && syncFits(rec.sync, baseScore) && !confirm('Die übernommene Zuordnung durch eine automatische ersetzen?')) return;
-  const r = rec, buffer = await recBuffer();
-  r.sync = { ...await realign(buffer), enabled: r.sync.enabled || !syncFits(r.sync, baseScore) };
+  if (rec.sync.source !== 'auto' && syncFits(rec.sync, baseScore) && !confirm(`Die ${rec.sync.source === 'app' ? 'übernommene' : 'von Hand korrigierte'} Zuordnung durch eine automatische ersetzen? Abgeschnittenes und Pausen bleiben.`)) return;
+  const r = rec, buffer = await recBuffer(), old = r.sync;
+  r.sync = { ...await realign(buffer, old), enabled: old.enabled || !syncFits(old, baseScore) };
+  if (syncView) { syncView.undo.push(old); syncView.selected = null; }
   await library.setRecSync(r.piece, r.sync);
   if (rec === r) return applyRecording();
 });
@@ -1003,6 +1027,237 @@ $('recRemove').onclick = guarded(async () => {
   if (was) muteVoices(false);
   return applyRecording();
 });
+
+// ---------- Aufnahme zuordnen (Korrekturansicht wie in der App) ----------
+// Lautstärkekurve der Aufnahme mit einem Strich je Taktanfang, im selben Zeitmaßstab wie die Pianorolle darüber.
+// Striche ziehen: sie werden orange (fest), die blauen werden neu zugeordnet. Finger ruhig auf einem blauen Strich:
+// fest an Ort und Stelle. Ersten Strich ziehen: alle blauen wandern mit. Dazu Abschneiden und Pausen.
+const PAUSE_COLOR = '#af52de', MANUAL_COLOR = '#ff9500', MARKER_HIT = 18, NEW_PAUSE = 2, MIN_PAUSE = 0.2;
+const keptOf = s => s && (s.trimStart != null || s.trimEnd != null) ? [s.trimStart ?? 0, s.trimEnd ?? 1e9] : null;
+const sortedPauses = s => [...(s.pauses ?? [])].sort((a, b) => a.start - b.start);
+const keptRange = s => [Math.max(0, s.trimStart ?? 0), Math.min(rec.buffer?.duration ?? Infinity, s.trimEnd ?? Infinity)];
+function closeSync() {
+  if (!syncView) return;
+  syncView.aligner?.close(); syncView = null;
+  $('syncBox').hidden = true;
+  if (score) position = Math.min(position, score.duration);
+}
+$('recEdit').onclick = guarded(async () => {
+  if (!recOn() || syncView) return;
+  const v = syncView = { aligner: null, envelope: null, undo: [], selected: null, draft: null, status: 'Aufnahme wird ausgewertet …' };
+  $('syncBox').hidden = false; recUI();
+  $('roll').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  try {
+    const buffer = await recBuffer(), a = await createAligner(buffer);
+    if (syncView !== v) { a.close(); return; }
+    Object.assign(v, { aligner: a, envelope: a.envelope, status: '' });
+    $('seek').max = endPos();
+    log(`Aufnahme zuordnen: ausgewertet in ${(a.analyzeMs / 1000).toFixed(1)} s`);
+  } catch (e) { if (syncView === v) closeSync(); recUI(); throw e; }
+});
+$('syncDone').onclick = () => { pause(); closeSync(); $('seek').max = endPos(); recUI(); };
+
+/** Geänderte Zuordnung übernehmen (die bisherige auf den Rückgängig-Stapel); mit `realign` die blauen Striche neu zuordnen. */
+async function commitSync(next, { realign = true } = {}) {
+  const v = syncView, r = rec;
+  if (!v || !r) return;
+  v.undo.push(r.sync); if (v.undo.length > 100) v.undo.shift();
+  v.draft = null;
+  r.sync = { ...next, source: 'edited' };
+  applyRecording({ keepAudio: true });
+  if (realign && v.aligner) {
+    const token = v.token = {};
+    v.status = 'Wird zugeordnet …';
+    const s = r.sync, anchors = Object.fromEntries(s.manual.map(k => [k, s.audioTimes[k]]));
+    const a = await v.aligner.align(baseScore, { anchors, kept: keptOf(s) });
+    if (v.token !== token || syncView !== v || rec !== r) return;   // inzwischen neuer geändert
+    r.sync = { ...r.sync, audioTimes: a.audioTimes, manual: a.manual, tuningCents: a.tuningCents };
+    v.status = '';
+    applyRecording({ keepAudio: true });
+  }
+  await library.setRecSync(r.piece, r.sync);
+}
+$('syncUndo').onclick = guarded(async () => {
+  const v = syncView;
+  if (!v?.undo.length) return;
+  pause(); v.token = null; v.status = '';
+  rec.sync = v.undo.pop(); v.selected = null;
+  applyRecording({ keepAudio: true });
+  await library.setRecSync(rec.piece, rec.sync);
+});
+$('syncAuto').onclick = guarded(() => {
+  const k = syncView?.selected, s = rec.sync;
+  if (k == null || !s.manual.includes(k)) return;
+  return commitSync({ ...s, manual: s.manual.filter(m => m !== k) });
+});
+$('syncMetro').onclick = () => { $('metronome').checked = !$('metronome').checked; $('metronome').dispatchEvent(new Event('change')); syncUI(); };
+$('metronome').addEventListener('change', () => syncUI());
+const pauseAt = (s, t) => sortedPauses(s).findIndex(p => p.start - 0.01 <= t && t <= p.end + 0.01);
+/** An der roten Linie eine Pause einfügen – oder die Pause dort entfernen. */
+$('syncPause').onclick = guarded(() => {
+  pause();
+  const s = rec.sync, here = position, list = sortedPauses(s), i = pauseAt(s, here);
+  if (i >= 0) list.splice(i, 1);
+  else {
+    const [lo, hi] = keptRange(s);
+    const before = list.filter(p => p.end <= here).at(-1)?.end ?? -Infinity, after = list.find(p => p.start >= here)?.start ?? Infinity;
+    const p = { start: Math.max(here - NEW_PAUSE / 2, before + 0.05, lo), end: Math.min(here + NEW_PAUSE / 2, after - 0.05, hi) };
+    if (p.end - p.start < MIN_PAUSE) return;
+    list.push(p); list.sort((a, b) => a.start - b.start);
+  }
+  return commitSync({ ...s, pauses: list }, { realign: false });
+});
+$('syncTrim').onchange = guarded(() => {
+  const what = $('syncTrim').value; $('syncTrim').value = '';
+  if (!what) return;
+  pause();
+  const s = { ...rec.sync }, here = position, [lo, hi] = keptRange(rec.sync);
+  if (what === 'start') { if (here <= 0.05 || here >= hi - 1) throw new Error('Zum Abschneiden des Anfangs die rote Linie dorthin spulen, wo die Musik beginnt.'); s.trimStart = here; }
+  if (what === 'end') { if (here <= lo + 1 || here >= rec.buffer.duration - 0.05) throw new Error('Zum Abschneiden des Endes die rote Linie dorthin spulen, wo die Musik aufhört.'); s.trimEnd = here; }
+  if (what === 'restoreStart') delete s.trimStart;
+  if (what === 'restoreEnd') delete s.trimEnd;
+  return commitSync(s);
+});
+function syncUI() {
+  if (!syncView) return;
+  const s = rec.sync, k = syncView.selected;
+  $('syncUndo').disabled = !syncView.undo.length;
+  $('syncAuto').disabled = k == null || !s.manual.includes(k);
+  $('syncAuto').textContent = k != null && s.manual.includes(k) ? `${k < baseScore.bars.length ? `Takt ${baseScore.bars[k].number}` : 'Ende'} automatisch` : 'Strich automatisch';
+  $('syncMetro').classList.toggle('on', $('metronome').checked);
+  const t = $('syncTrim');
+  t.options[3].disabled = s.trimStart == null; t.options[4].disabled = s.trimEnd == null;
+}
+
+const sc = $('syncCanvas'), gs = sc.getContext('2d');
+function drawSync() {
+  if (!syncView || !view || !rec) return;
+  const w = sc.clientWidth, h = sc.clientHeight, d = devicePixelRatio || 1;
+  if (sc.width !== Math.round(w * d) || sc.height !== Math.round(h * d)) { sc.width = Math.round(w * d); sc.height = Math.round(h * d); }
+  gs.setTransform(d, 0, 0, d, 0, 0); gs.clearRect(0, 0, w, h);
+  const style = getComputedStyle(document.body), fg = style.color, accent = style.getPropertyValue('--accent');
+  const s = syncView.draft ?? rec.sync, x = t => view.x0 + (t - view.now) * scale, tAt = px => view.now + (px - view.x0) / scale;
+  const label = 16, bottom = h - 2, maxH = bottom - label - 4;
+  // Lautstärke (Wurzel, damit leise Stellen sichtbar bleiben)
+  const env = syncView.envelope;
+  if (env) {
+    if (!syncView.peak) { let m = 0; for (const v of env) m = Math.max(m, v); syncView.peak = Math.sqrt(m) || 1; }
+    gs.fillStyle = fg; gs.globalAlpha = 0.35;
+    for (let px = 0; px < w; px += 2) {
+      const i0 = Math.max(0, Math.floor(tAt(px) * 100)), i1 = Math.min(env.length, Math.max(i0 + 1, Math.floor(tAt(px + 2) * 100)));
+      if (i0 >= i1) continue;
+      let m = 0; for (let i = i0; i < i1; i++) m = Math.max(m, env[i]);
+      const bh = Math.max(1, Math.sqrt(m) / syncView.peak * maxH); gs.fillRect(px, bottom - bh, 1.4, bh);
+    }
+    gs.globalAlpha = 1;
+  }
+  // Abgeschnittenes grau, Grenze gestrichelt
+  const [lo, hi] = keptRange(s), dur = rec.buffer?.duration ?? hi;
+  for (const [a, b, edge, on] of [[-1e9, lo, lo, lo > 0.001], [hi, 1e9, hi, hi < dur - 0.001]]) {
+    if (!on) continue;
+    gs.fillStyle = '#8e8e93'; gs.globalAlpha = 0.45; const xa = Math.max(-1, x(a)), xb = Math.min(w + 1, x(b)); if (xb > xa) gs.fillRect(xa, 0, xb - xa, h);
+    gs.globalAlpha = 0.8; gs.fillStyle = fg; for (let yy = 0; yy < h; yy += 7) gs.fillRect(x(edge) - 0.75, yy, 1.5, 4);
+    gs.globalAlpha = 1;
+  }
+  // Pausen: lila, Anfang und Ende mit Griff
+  for (const p of sortedPauses(s)) {
+    const xa = x(p.start), xb = x(p.end);
+    if (xb < -30 || xa > w + 30) continue;
+    gs.fillStyle = PAUSE_COLOR; gs.globalAlpha = 0.15; gs.fillRect(xa, label, xb - xa, h - label); gs.globalAlpha = 1;
+    for (const e of [xa, xb]) { gs.fillRect(e - 1, label, 2, h - label); gs.fillRect(e - 5, h - 22, 10, 18); }
+    if (xb - xa > 30) { gs.font = '18px system-ui'; gs.textAlign = 'center'; gs.fillText('𝄽', (xa + xb) / 2, label + 20); gs.textAlign = 'start'; }
+  }
+  // Taktanfänge: blau automatisch, orange fest
+  gs.font = '11px system-ui'; gs.textBaseline = 'middle'; gs.textAlign = 'center';
+  let lastLabel = -100;
+  s.audioTimes.forEach((t, k) => {
+    const px = x(t);
+    if (px < -30 || px > w + 30) return;
+    const color = s.manual.includes(k) ? MANUAL_COLOR : accent, sel = k === syncView.selected;
+    gs.fillStyle = color;
+    if (sel) { gs.globalAlpha = 0.15; gs.fillRect(px - 7, label, 14, h - label); gs.globalAlpha = 1; }
+    const lw = sel || syncDrag?.index === k || syncDrag?.all ? 3 : 1.5; gs.fillRect(px - lw / 2, label, lw, h - label);
+    if (px - lastLabel > 26) { gs.fillText(k < baseScore.bars.length ? baseScore.bars[k].number : 'Ende', px, label / 2); lastLabel = px; }
+  });
+  gs.textAlign = 'start';
+  gs.fillStyle = '#e02020'; gs.fillRect(view.x0 - 1, 0, 2, h);
+  if (syncView.status) { gs.fillStyle = fg; gs.font = '12px system-ui'; gs.textAlign = 'right'; gs.fillText(syncView.status, w - 6, label + 10); gs.textAlign = 'start'; }
+  setText('syncPause', pauseAt(rec.sync, view.now) >= 0 ? '𝄽 Pause entfernen' : '𝄽 Pause einfügen');
+}
+
+// Gesten: Strich oder Pausenrand ziehen, sonst spulen; zwei Finger zoomen die Zeit
+const syncPointers = new Map();
+let syncDrag = null, syncPinch = null;
+sc.onpointerdown = e => {
+  if (!syncView || !view || !rec) return;
+  syncPointers.set(e.pointerId, e); try { sc.setPointerCapture(e.pointerId); } catch {}
+  if (syncPointers.size === 2) {
+    const [p, q] = [...syncPointers.values()];
+    clearTimeout(syncDrag?.hold); syncDrag = null; syncPinch = { dx: Math.abs(p.clientX - q.clientX), scale }; return;
+  }
+  const s = rec.sync, t = view.now + (e.offsetX - view.x0) / scale, hit = MARKER_HIT / scale;
+  let k = 0; s.audioTimes.forEach((a, i) => { if (Math.abs(a - t) < Math.abs(s.audioTimes[k] - t)) k = i; });
+  const markerDist = Math.abs(s.audioTimes[k] - t);
+  let edge = null;
+  sortedPauses(s).forEach((p, i) => { for (const [v, isEnd] of [[p.start, false], [p.end, true]]) if (!edge || Math.abs(v - t) < edge.d) edge = { i, isEnd, d: Math.abs(v - t) }; });
+  const x = e.clientX;
+  if (edge && edge.d < hit && edge.d <= markerDist && !syncView.status) {
+    pause(); syncDrag = { pause: edge.i, isEnd: edge.isEnd, original: sortedPauses(s)[edge.i], x }; syncView.selected = null;
+  } else if (markerDist < hit && !syncView.status) {
+    pause();
+    syncDrag = k === 0 ? { all: true, index: 0, original: [...s.audioTimes], x } : { index: k, original: s.audioTimes[k], x };
+    syncView.selected = k;
+    // Finger ruhig auf einem blauen Strich: an Ort und Stelle fest
+    if (!s.manual.includes(k)) syncDrag.hold = setTimeout(() => {
+      if (!syncDrag || syncDrag.index !== k || syncDrag.moved) return;
+      syncView.draft = { ...rec.sync, manual: [...rec.sync.manual, k] }; syncDrag.pinned = true; navigator.vibrate?.(20);
+    }, 500);
+  } else syncDrag = { pan: true, original: playing ? positionAt(ctx.currentTime - outputDelay()) : position, x, resume: false };
+  syncUI();
+};
+sc.onpointermove = e => {
+  if (!syncPointers.has(e.pointerId)) return;
+  syncPointers.set(e.pointerId, e);
+  if (syncPinch && syncPointers.size === 2) {
+    const [p, q] = [...syncPointers.values()], dx = Math.abs(p.clientX - q.clientX);
+    if (syncPinch.dx >= 40) scale = Math.min(400, Math.max(20, syncPinch.scale * Math.max(dx, 1) / syncPinch.dx));
+    return;
+  }
+  const g = syncDrag;
+  if (!g) return;
+  const px = e.clientX - g.x, dt = px / scale;
+  if (!g.moved && Math.abs(px) <= 3) return;
+  g.moved = true; clearTimeout(g.hold);
+  const s = rec.sync;
+  if (g.pan) {
+    if (playing) { g.resume = true; pause(); }
+    position = Math.min(endPos(), Math.max(0, g.original - dt));
+  } else if (g.all) {
+    // Von Hand gesetzte (orange) Striche bleiben, wo sie sind
+    syncView.draft = { ...s, audioTimes: s.audioTimes.map((a, i) => i === 0 || !s.manual.includes(i) ? g.original[i] + dt : a), manual: [...new Set([...s.manual, 0])] };
+  } else if (g.index != null) {
+    const k = g.index, lower = k > 0 ? s.audioTimes[k - 1] + 0.05 : -Infinity, upper = k + 1 < s.audioTimes.length ? s.audioTimes[k + 1] - 0.05 : Infinity;
+    const times = [...s.audioTimes]; times[k] = Math.min(Math.max(g.original + dt, lower), upper);
+    syncView.draft = { ...s, audioTimes: times, manual: [...new Set([...s.manual, k])] };
+  } else if (g.pause != null) {
+    const list = sortedPauses(s), i = g.pause, o = g.original, [lo, hi] = keptRange(s);
+    if (g.isEnd) list[i] = { ...list[i], end: Math.min(Math.max(o.end + dt, o.start + MIN_PAUSE), Math.min(list[i + 1] ? list[i + 1].start - 0.05 : Infinity, hi)) };
+    else list[i] = { ...list[i], start: Math.max(Math.min(o.start + dt, o.end - MIN_PAUSE), Math.max(list[i - 1] ? list[i - 1].end + 0.05 : -Infinity, lo)) };
+    syncView.draft = { ...s, pauses: list };
+  }
+};
+sc.onpointerup = sc.onpointercancel = e => {
+  syncPointers.delete(e.pointerId);
+  if (syncPointers.size < 2) syncPinch = null;
+  const g = syncDrag; syncDrag = null;
+  if (!g) return;
+  clearTimeout(g.hold);
+  const draft = syncView?.draft;
+  if (g.pan) { if (!g.moved && syncView) syncView.selected = null; if (g.resume) guarded(() => play(position, { countIn: false }))(); }
+  else if (draft && (g.moved || g.pinned)) guarded(() => commitSync(draft, { realign: g.pause == null }))();
+  else if (syncView) syncView.draft = null;
+  syncUI();
+};
 // ---------- Gespeicherte Stücke mit Ordnern (IndexedDB, nur auf diesem Gerät) ----------
 // Stück: { name (Dateiname, eindeutig), folder ('' = oberste Ebene, sonst „A/B“), data, used }; Ordner: { path }
 const library = (() => {
@@ -1193,4 +1448,4 @@ show(demoScore());
 })().catch(e => log(`Gespeicherte Stücke nicht lesbar: ${e.message}`));
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
-export const debug = { get rec() { return rec; }, get mixRec() { return mixRec; }, library, get baseScore() { return baseScore; }, get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
+export const debug = { get rec() { return rec; }, get view() { return view; }, get syncView() { return syncView; }, get scale() { return scale; }, get mixRec() { return mixRec; }, library, get baseScore() { return baseScore; }, get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };

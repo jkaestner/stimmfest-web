@@ -15,22 +15,46 @@ export async function decodeRecording(data) {
   return buffer;
 }
 
-/** Automatische Zuordnung im Hintergrund (recording-worker.js). */
-export async function alignRecording(buffer, score) {
+/** Auswertung der Aufnahme im Hintergrund (recording-worker.js); danach beliebig oft zuordnen. */
+export async function createAligner(buffer) {
   const length = Math.ceil(buffer.duration * ANALYSIS_RATE);
   const off = new OfflineAudioContext(1, length, ANALYSIS_RATE), src = off.createBufferSource();
   src.buffer = buffer; src.connect(off.destination); src.start();
   const mono = (await off.startRendering()).getChannelData(0);
-  const notes = score.voices.flatMap(v => v.notes.filter(n => !n.clap).map(n => ({ start: n.start, end: n.end, midi: n.midi })));
   const worker = new Worker('recording-worker.js');
+  let chain = Promise.resolve();
+  // Aufträge nacheinander, je eine Antwort
+  const call = (msg, transfer = []) => {
+    const run = chain.then(() => new Promise((ok, fail) => {
+      worker.onmessage = e => e.data.error ? fail(new Error(e.data.error)) : ok(e.data);
+      worker.onerror = e => fail(new Error(e.message || 'Zuordnung abgebrochen'));
+      worker.postMessage(msg, transfer);
+    }));
+    chain = run.catch(() => {});
+    return run;
+  };
   try {
-    const r = await new Promise((ok, fail) => {
-      worker.onmessage = e => ok(e.data); worker.onerror = e => fail(new Error(e.message || 'Zuordnung abgebrochen'));
-      worker.postMessage({ mono, notes, bars: score.bars.map(b => b.time), total: score.duration }, [mono.buffer]);
-    });
-    if (r.error) throw new Error(r.error);
-    return { audioTimes: r.audioTimes, tuningCents: r.tuningCents, measureCount: score.bars.length, manual: [], enabled: true, source: 'auto', ms: r.ms };
-  } finally { worker.terminate(); }
+    const info = await call({ type: 'analyze', mono }, [mono.buffer]);
+    return {
+      envelope: info.envelope, analyzeMs: info.ms,
+      /** anchors: { Takt-Index: s } fest; kept: [von, bis] (s) oder null. */
+      align: async (score, { anchors = {}, kept = null } = {}) => {
+        const notes = score.voices.flatMap(v => v.notes.filter(n => !n.clap).map(n => ({ start: n.start, end: n.end, midi: n.midi })));
+        const r = await call({ type: 'align', notes, bars: score.bars.map(b => b.time), total: score.duration, anchors, kept });
+        return { audioTimes: r.audioTimes, tuningCents: r.tuningCents, measureCount: score.bars.length, manual: r.manual, ms: r.ms };
+      },
+      close: () => worker.terminate(),
+    };
+  } catch (e) { worker.terminate(); throw e; }
+}
+
+/** Einmalige automatische Zuordnung (beim Hinzufügen). */
+export async function alignRecording(buffer, score, kept = null) {
+  const a = await createAligner(buffer);
+  try {
+    const sync = await a.align(score, { kept });
+    return { ...sync, enabled: true, source: 'auto', ms: [a.analyzeMs, sync.ms] };
+  } finally { a.close(); }
 }
 
 /** Passt eine Zuordnung (auch aus der App, „….abgleich.json“) zu diesen Noten? */

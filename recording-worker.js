@@ -1,7 +1,9 @@
 // Zuordnung einer Chor-Aufnahme zu den Noten, übertragen aus Ton/Score/RecordingSync.swift
 // (RecordingFeatures.analyze und RecordingAligner.align, ohne feste Punkte).
-// Eingang: { mono: Float32Array (22 050 Hz), notes: [{ start, end, midi }] (s laut Noten), bars: [s], total: s }
-// Ausgang: { audioTimes: [s je Taktanfang + Stückende], tuningCents, envelope (100/s), duration }
+// Der Worker merkt sich die Merkmale der Aufnahme, Neu-Zuordnen (nach dem Verschieben eines Strichs) geht dann schnell.
+// { type: 'analyze', mono: Float32Array (22 050 Hz) } → { envelope (100/s), duration, tuningCents }
+// { type: 'align', notes: [{ start, end, midi }] (s laut Noten), bars: [s], total: s, anchors: { Takt: s }, kept: [von, bis] | null }
+//   → { audioTimes: [s je Taktanfang + Stückende], tuningCents, manual: [Takte] }
 
 const SR = 22050, CHROMA_RATE = 10, FLUX_RATE = 100;
 
@@ -111,16 +113,23 @@ function analyze(x) {
   return { chroma, rms, onsets, envelope, tuningCents: tuning, duration };
 }
 
+/** Außerhalb von `kept` (abgeschnitten) gilt die Aufnahme als still. */
+function masked(f, [lo, hi]) {
+  const inside = t => t >= lo && t <= hi;
+  return { ...f, rms: f.rms.map((v, i) => inside(i / CHROMA_RATE) ? v : 0), onsets: f.onsets.map((v, i) => inside(i / FLUX_RATE) ? v : 0) };
+}
+
 // ---------- Zuordnung ----------
-function align(score, features) {
-  let scale = 1, sync = alignAt(score, features, scale);
+// anchors: von Hand festgelegte Taktanfänge (Takt-Index → Zeit in der Aufnahme); die Zuordnung führt durch diese Punkte.
+function align(score, features, anchors = {}) {
+  let scale = 1, sync = alignAt(score, features, scale, anchors);
   for (let k = 0; k < 2; k++) {
     const ratio = tempoRatio(sync, score, scale);
     if (ratio == null || Math.abs(ratio - 1) <= 0.02) break;
     scale = Math.min(2, Math.max(0.5, scale * ratio));
-    sync = alignAt(score, features, scale);
+    sync = alignAt(score, features, scale, anchors);
   }
-  return sync;
+  return { ...sync, manual: Object.keys(anchors).map(Number).sort((a, b) => a - b) };
 }
 function tempoRatio(sync, score, scale) {
   const s = [...score.bars, score.total], K = s.length - 1;
@@ -130,7 +139,7 @@ function tempoRatio(sync, score, scale) {
 }
 const median = v => { const s = [...v].sort((a, b) => a - b); return !s.length ? 0 : s.length % 2 ? s[s.length >> 1] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
 
-function alignAt(score, features, scale) {
+function alignAt(score, features, scale, anchors) {
   const rate = CHROMA_RATE, total = score.total * scale, audio = features.chroma, n = audio.length;
   const m = Math.ceil(total * rate) + 1;
   // Noten als Tonklassen-Profil (mit Obertönen)
@@ -151,14 +160,29 @@ function alignAt(score, features, scale) {
   const scoreSilent = notesChroma.map(c => c.every(v => v === 0));
   const flatS = new Float32Array(m * 12); S.forEach((c, j) => flatS.set(c, j * 12));
   const silentRow = Float32Array.from(scoreSilent, s => s ? 0 : 0.7);
+  // Feste Punkte: vor einem solchen Punkt der Aufnahme darf der Weg nicht hinter den Takt in den Noten, danach nicht davor
+  const measureStarts = [...score.bars, score.total];
+  const anchorFrames = Object.entries(anchors).flatMap(([k, t]) => {
+    k = +k; if (k < 0 || k >= measureStarts.length) return [];
+    const i = roundAway(t * rate), j = roundAway(measureStarts[k] * scale * rate);
+    return i >= 0 && i < n && j >= 0 && j < m ? [{ i, j }] : [];
+  });
+  const blocked = 1e6;
   const costRow = (i, row) => {
-    if (audioSilent[i]) { row.set(silentRow); return; }
-    const a = A[i];
-    for (let j = 0; j < m; j++) {
-      const o = j * 12;
-      let d = 0; for (let k = 0; k < 12; k++) d += flatS[o + k] * a[k];
-      row[j] = scoreSilent[j] ? 0.35 : 1 - d;
+    if (audioSilent[i]) row.set(silentRow);
+    else {
+      const a = A[i];
+      for (let j = 0; j < m; j++) {
+        const o = j * 12;
+        let d = 0; for (let k = 0; k < 12; k++) d += flatS[o + k] * a[k];
+        row[j] = scoreSilent[j] ? 0.35 : 1 - d;
+      }
     }
+    if (!anchorFrames.length) return;
+    let low = 0, high = m - 1;
+    for (const f of anchorFrames) { if (f.i < i) low = Math.max(low, f.j); if (f.i > i) high = Math.min(high, f.j); }
+    for (let j = 0; j < Math.min(low, m); j++) row[j] = blocked;
+    for (let j = Math.max(0, high + 1); j < m; j++) row[j] = blocked;
   };
   // DTW mit Schritten (1,1), (2,1), (1,2), Abweichung vom Tempo kostet
   const penalty = 0.6, inf = 3.4e38 / 4;
@@ -238,8 +262,25 @@ function alignAt(score, features, scale) {
     else offsets[k] = b != null ? smooth[b] : a != null ? smooth[a] : 0;
   }
   const audioTimes = measureTimes.map((t, k) => t + offsets[k]);
-  for (let k = 1; k < audioTimes.length; k++) if (audioTimes[k] <= audioTimes[k - 1] + 0.05) audioTimes[k] = audioTimes[k - 1] + 0.05;
-  for (let k = audioTimes.length - 2; k >= 0; k--) if (audioTimes[k] >= audioTimes[k + 1] - 0.05) audioTimes[k] = audioTimes[k + 1] - 0.05;
+  // Was die Aufnahme an den festen Punkten nicht hergibt, als gleitende Verschiebung auf die übrigen Takte verteilen
+  const fixed = Object.keys(anchors).map(Number).filter(k => k >= 0 && k < audioTimes.length).sort((a, b) => a - b);
+  if (fixed.length) {
+    const shift = fixed.map(k => anchors[k] - audioTimes[k]);
+    for (let k = 0; k < audioTimes.length; k++) {
+      const after = fixed.findIndex(f => f >= k);
+      let d;
+      if (after < 0) d = shift.at(-1);
+      else if (after === 0) d = shift[0];
+      else {
+        const k0 = fixed[after - 1], k1 = fixed[after];
+        d = shift[after - 1] + (measureTimes[k] - measureTimes[k0]) / Math.max(1e-9, measureTimes[k1] - measureTimes[k0]) * (shift[after] - shift[after - 1]);
+      }
+      audioTimes[k] += d;
+    }
+    for (const k of fixed) audioTimes[k] = anchors[k];
+  }
+  for (let k = 1; k < audioTimes.length; k++) if (audioTimes[k] <= audioTimes[k - 1] + 0.05 && anchors[k] == null) audioTimes[k] = audioTimes[k - 1] + 0.05;
+  for (let k = audioTimes.length - 2; k >= 0; k--) if (audioTimes[k] >= audioTimes[k + 1] - 0.05 && anchors[k] == null) audioTimes[k] = audioTimes[k + 1] - 0.05;
   return { audioTimes, tuningCents: features.tuningCents };
 }
 function onsetScore(times, onsets) {
@@ -254,12 +295,16 @@ function onsetScore(times, onsets) {
 }
 function linear(score, tuningCents) { return { audioTimes: [...score.bars, score.total], tuningCents }; }
 
+let features = null;
 self.onmessage = ({ data }) => {
   try {
     const t0 = performance.now();
-    const features = analyze(data.mono);
-    const t1 = performance.now();
-    const sync = align(data, features);
-    self.postMessage({ ...sync, envelope: features.envelope, duration: features.duration, ms: [Math.round(t1 - t0), Math.round(performance.now() - t1)] });
+    if (data.type === 'analyze') {
+      features = analyze(data.mono);
+      self.postMessage({ envelope: features.envelope, duration: features.duration, tuningCents: features.tuningCents, ms: Math.round(performance.now() - t0) });
+    } else {
+      const f = data.kept ? masked(features, data.kept) : features;
+      self.postMessage({ ...align(data, f, data.anchors ?? {}), ms: Math.round(performance.now() - t0) });
+    }
   } catch (e) { self.postMessage({ error: e.message }); }
 };

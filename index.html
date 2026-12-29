@@ -21,6 +21,7 @@ button:disabled { opacity:.45 }
 .file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
 label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
 label.check { display:flex; gap:8px; align-items:center; min-height:44px }
+#syncCanvas { height:130px; margin-top:4px }
 canvas { display:block; width:100%; height:max(300px, 45vh); border:1px solid var(--line); border-radius:10px; touch-action:none }
 button.on { background:var(--accent); border-color:var(--accent); color:#fff }
 #seek { width:100%; margin:4px 0 8px } #barText, #stats { font-variant-numeric:tabular-nums } #stats { color:var(--dim); min-height:1.4em }
@@ -70,6 +71,18 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   <button id="fitOwn" class="zoom top" aria-label="Tonhöhe auf eigene Stimme zoomen" title="Tonhöhe auf eigene Stimme zoomen">↕</button>
   <button id="fitRange" class="zoom bottom" aria-label="Tonhöhe auf eigenen Stimmumfang zoomen" title="Tonhöhe auf eigenen Stimmumfang zoomen">👤</button>
 </div>
+<div id="syncBox" hidden>
+  <div class="row between"><strong>Aufnahme zuordnen</strong><button id="syncDone">Fertig</button></div>
+  <canvas id="syncCanvas"></canvas>
+  <div class="row">
+    <button id="syncUndo" aria-label="Rückgängig" title="Rückgängig">↶</button>
+    <select id="syncTrim" aria-label="Anfang oder Ende abschneiden"><option value="">✂︎ Abschneiden</option><option value="start">Anfang bis hier abschneiden</option><option value="end">Ende ab hier abschneiden</option><option value="restoreStart">Anfang wiederherstellen</option><option value="restoreEnd">Ende wiederherstellen</option></select>
+    <button id="syncPause">𝄽 Pause einfügen</button>
+    <button id="syncAuto" disabled>Strich automatisch</button>
+    <button id="syncMetro">Metronom</button>
+  </div>
+  <p class="hint">Jeder Strich ist ein Taktanfang in der Aufnahme; sie läuft unter der roten Linie durch. Wischen spult, zwei Finger zoomen. Mit Metronom hörst du, ob die Takte passen. Liegt ein Strich daneben, zieh ihn an die richtige Stelle: Er wird orange und bleibt fest, die blauen werden neu zugeordnet. Finger kurz ruhig auf einem blauen Strich: Er wird an Ort und Stelle fest. Den ersten Strich ziehen: Alle blauen wandern mit (Vorspiel). Einen orangen Strich antippen und „automatisch“: Er wird wieder blau. Ansage oder Applaus: an die Stelle spulen und abschneiden. Macht der Chor eine Pause, die nicht in den Noten steht: an die Stelle spulen, „Pause einfügen“ und die lila Striche an Anfang und Ende ziehen; dort warten die Noten.</p>
+</div>
 <div id="live"></div>
 <div id="stats"></div>
 <p class="hint">Pianorolle: senkrecht wischen verschiebt die Tonhöhe, waagrecht spulen; die rote Linie lässt sich verschieben. Zwei Finger waagrecht auseinander zoomen die Zeit, senkrecht die Tonhöhe. ↕ zeigt die eigene Stimme, 👤 deinen Stimmumfang. Schleife: die Griffe oben an ihren Grenzen ziehen.</p>
@@ -103,7 +116,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   <label class="file"><span id="recAddText">Aufnahme hinzufügen</span><input id="recFile" type="file" multiple></label>
   <label class="check"><input id="recUse" type="checkbox"> mit Aufnahme abspielen</label>
 </div>
-<div class="row"><button id="recRealign">Neu zuordnen</button><button id="recRemove">Aufnahme entfernen</button></div>
+<div class="row"><button id="recEdit">Zuordnung korrigieren …</button><button id="recRealign">Neu zuordnen</button><button id="recRemove">Aufnahme entfernen</button></div>
 <p class="hint">MP3, M4A oder WAV, etwa von einer Chorprobe. Sie wird automatisch den Takten zugeordnet; Pianorolle, Liedtext, Metronom, Schleife und Bewertung folgen dann der Aufnahme, das Tempo ist das der Aufnahme. Eine Zuordnung aus der App („….abgleich.json“) kann zusammen mit der Aufnahme ausgewählt werden und wird übernommen. Die Aufnahme bleibt nur auf diesem Gerät.</p>
 </div>
 
