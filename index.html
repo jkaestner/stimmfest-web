@@ -22,7 +22,7 @@ button.running, button.running:disabled { opacity:1; background:var(--accent); b
 .file { display:inline-flex; align-items:center } .file input { position:absolute; opacity:0; width:1px; height:1px }
 label.range { display:flex; gap:8px; align-items:center; flex:1 1 240px } label.range input { flex:1; min-width:80px }
 label.check { display:flex; gap:8px; align-items:center; min-height:44px }
-label.range > span.lab { flex:0 0 5.2em }
+label.range > span.lab { flex:0 0 6em; white-space:nowrap }
 button.micon { background:#d70015; border-color:#d70015; color:#fff }
 details { margin:8px 0 } details summary { min-height:36px; color:var(--accent); font-weight:600; cursor:pointer }
 #syncCanvas { height:130px; margin-top:4px }
@@ -43,6 +43,7 @@ button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
 [hidden] { display:none !important }
+.mixer { margin:6px 0 } .mixer .row { margin:0; gap:4px 8px } .mixer label.check { min-height:34px }
 .dot { display:inline-block; width:12px; height:12px; border-radius:50%; margin-right:6px; vertical-align:-1px; flex:none }
 #voiceBtn { display:inline-flex; align-items:center }
 dialog.menu { width:min(320px, calc(100vw - 48px)); padding:6px 0 }
@@ -99,6 +100,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   </div>
   <details><summary>Hilfe zum Zuordnen</summary><p class="hint">Jeder Strich ist ein Taktanfang in der Aufnahme; sie läuft unter der roten Linie durch. Wischen spult, zwei Finger zoomen. Mit Metronom hörst du, ob die Takte passen. Liegt ein Strich daneben, zieh ihn an die richtige Stelle: Er wird orange und bleibt fest, die blauen werden neu zugeordnet. Finger kurz ruhig auf einem blauen Strich: Er wird an Ort und Stelle fest. Den ersten Strich ziehen: Alle blauen wandern mit (Vorspiel). Einen orangen Strich antippen und „automatisch“: Er wird wieder blau. Ansage oder Applaus: an die Stelle spulen und abschneiden. Macht der Chor eine Pause, die nicht in den Noten steht: an die Stelle spulen, „Pause einfügen“ und die lila Striche an Anfang und Ende ziehen; dort warten die Noten.</p></details>
 </div>
+<div class="mixer">
 <div class="row">
   <label class="range"><span class="lab"><span id="ownDot" class="dot"></span>meine St.</span><input id="ownVol" type="range" min="0" max="100" value="100" aria-label="Lautstärke eigene Stimme"></label>
   <label class="check"><input id="ownMute" type="checkbox"> stumm</label>
@@ -110,6 +112,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
 <div class="row" id="recRow" hidden>
   <label class="range"><span class="lab">Aufnahme</span><input id="recVol" type="range" min="0" max="100" value="80" aria-label="Lautstärke Aufnahme"></label>
   <label class="check"><input id="recMute" type="checkbox"> stumm</label>
+</div>
 </div>
 <div id="sing" hidden><span id="singNote"></span><span class="meter" aria-hidden="true"><span id="singBar"></span></span><span id="singDb"></span></div>
 <div id="live"></div>
