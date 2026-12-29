@@ -42,6 +42,11 @@ button.zoom.top { top:24px } button.zoom.bottom { bottom:26px }
 pre { background:var(--box); padding:10px; border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; user-select:text; -webkit-user-select:text }
 #error { color:#d70015; font-weight:600 }
 [hidden] { display:none !important }
+.dot { display:inline-block; width:12px; height:12px; border-radius:50%; margin-right:6px; vertical-align:-1px; flex:none }
+#voiceBtn { display:inline-flex; align-items:center }
+dialog.menu { width:min(320px, calc(100vw - 48px)); padding:6px 0 }
+dialog.menu button { display:flex; align-items:center; width:100%; border:none; border-radius:0; background:none; text-align:left; padding:10px 16px }
+dialog.menu button + button { border-top:1px solid var(--line) } dialog.menu .check { margin-left:auto; color:var(--accent); font-weight:600 }
 .title { font-size:18px } .between { justify-content:space-between }
 dialog { width:min(560px, calc(100vw - 24px)); max-height:85vh; border:1px solid var(--line); border-radius:14px; background:var(--bg); color:var(--fg); padding:12px 16px }
 dialog::backdrop { background:rgba(0,0,0,.35) }
@@ -58,6 +63,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   <button id="libOpen">Stücke …</button>
   <strong id="title" class="title"></strong>
 </div>
+<dialog id="voiceDialog" class="menu" aria-label="Eigene Stimme"><div id="voiceList"></div></dialog>
 <dialog id="libDialog">
   <div class="row between"><div id="libPath"></div><button id="libClose">Fertig</button></div>
   <div class="row">
@@ -93,7 +99,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
   <details><summary>Hilfe zum Zuordnen</summary><p class="hint">Jeder Strich ist ein Taktanfang in der Aufnahme; sie läuft unter der roten Linie durch. Wischen spult, zwei Finger zoomen. Mit Metronom hörst du, ob die Takte passen. Liegt ein Strich daneben, zieh ihn an die richtige Stelle: Er wird orange und bleibt fest, die blauen werden neu zugeordnet. Finger kurz ruhig auf einem blauen Strich: Er wird an Ort und Stelle fest. Den ersten Strich ziehen: Alle blauen wandern mit (Vorspiel). Einen orangen Strich antippen und „automatisch“: Er wird wieder blau. Ansage oder Applaus: an die Stelle spulen und abschneiden. Macht der Chor eine Pause, die nicht in den Noten steht: an die Stelle spulen, „Pause einfügen“ und die lila Striche an Anfang und Ende ziehen; dort warten die Noten.</p></details>
 </div>
 <div class="row">
-  <label class="range"><span class="lab">meine St.</span><input id="ownVol" type="range" min="0" max="100" value="100" aria-label="Lautstärke eigene Stimme"></label>
+  <label class="range"><span class="lab"><span id="ownDot" class="dot"></span>meine St.</span><input id="ownVol" type="range" min="0" max="100" value="100" aria-label="Lautstärke eigene Stimme"></label>
   <label class="check"><input id="ownMute" type="checkbox"> stumm</label>
 </div>
 <div class="row">
@@ -108,7 +114,7 @@ button.link { border:none; background:none; padding:4px 2px; min-height:36px; co
 <div id="live"></div>
 <div id="stats"></div>
 <div class="row">
-  <label>Eigene Stimme <select id="voice"></select></label>
+  <span>Eigene Stimme</span><button id="voiceBtn" aria-haspopup="dialog" aria-label="Eigene Stimme wählen"></button><select id="voice" hidden></select>
   <button id="loop">Schleife</button>
 </div>
 <div class="row">

@@ -721,20 +721,23 @@ function drawRoll() {
   }
   score.voices.forEach((v, i) => {
     if (i === own) return;
-    g2.fillStyle = '#8e8e93'; g2.globalAlpha = 0.3;
-    for (const n of v.notes) if (!n.clap && x(n.end) > 0 && x(n.start) < w) g2.globalAlpha = n === preview?.note ? 0.9 : 0.3, g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
+    // wie in der App: andere Stimmen in ihrer Farbe abgeschwächt, stumm noch schwächer (außer mit Aufnahme)
+    const base = $('othersMute').checked && !recOn() ? 0.12 : 0.4;
+    g2.fillStyle = voiceColor(i);
+    for (const n of v.notes) if (!n.clap && x(n.end) > 0 && x(n.start) < w) g2.globalAlpha = n === preview?.note ? 0.9 : n.start <= now && now < n.end ? base + 0.3 : base, g2.fillRect(x(n.start), y(n.midi) - row * 0.42, Math.max(2, (n.end - n.start) * scale - 1.5), row * 0.84);
   });
   for (const n of score.voices[own].notes) {
     if (x(n.end) < 0 || x(n.start) > w) continue;
     const sounding = (n.start <= now && now < n.end) || n === preview?.note, nx = x(n.start), nw = Math.max(2, (n.end - n.start) * scale - 1.5);
     if (n.clap) {   // Klatschen: Kreuz auf der Mittellinie
-      const cy = top + rollH / 2; g2.strokeStyle = '#2f7de1'; g2.lineWidth = 2; g2.globalAlpha = sounding ? 1 : 0.65;
+      const cy = top + rollH / 2; g2.strokeStyle = voiceColor(own); g2.lineWidth = 2; g2.globalAlpha = sounding ? 1 : 0.65;
       g2.beginPath(); g2.moveTo(nx, cy - 6); g2.lineTo(nx + 12, cy + 6); g2.moveTo(nx + 12, cy - 6); g2.lineTo(nx, cy + 6); g2.stroke();
       continue;
     }
-    g2.globalAlpha = sounding ? 1 : 0.65; g2.fillStyle = sounding ? '#1a5fc0' : '#2f7de1';
+    g2.globalAlpha = sounding ? 1 : 0.8; g2.fillStyle = voiceColor(own);
     g2.fillRect(nx, y(n.midi) - row * 0.42, nw, row * 0.84);
     const r = ratings.get(n);
+    if (sounding && !r) { g2.globalAlpha = 0.8; g2.strokeStyle = fg; g2.lineWidth = 1.5; g2.strokeRect(nx - 0.75, y(n.midi) - row * 0.42 - 0.75, nw + 1.5, row * 0.84 + 1.5); }
     if (r) { g2.globalAlpha = 1; g2.strokeStyle = RATING_COLOR[r.rating]; g2.lineWidth = 2.5; g2.strokeRect(nx - 1, y(n.midi) - row * 0.42 - 1.5, nw + 2, row * 0.84 + 3); }
   }
   g2.globalAlpha = 1;
@@ -901,7 +904,8 @@ function show(s) {
   $('tempo').value = saved.tempo ?? 100; $('tempoText').textContent = `${$('tempo').value} %`;
   $('seek').max = s.duration;
   $('title').textContent = s.title;
-  $('voice').replaceChildren(...s.voices.map((v, i) => new Option(v.label + (v.accompaniment ? ' (Begleitung)' : ''), i, false, i === own)));
+  $('voice').replaceChildren(...s.voices.map((v, i) => new Option(voiceText(v), i, false, i === own)));
+  voiceButton();
   log(`Stück „${s.title}“: ${s.voices.length} Stimmen, ${s.voices.reduce((n, v) => n + v.notes.length, 0)} Noten, ${s.bars.length} Takte, ${Math.round(s.duration)} s`);
   recUI();
 }
@@ -934,7 +938,32 @@ $('loop').onclick = guarded(() => {
   $('loop').classList.toggle('on', !!loop);
   return restart();
 });
-$('voice').onchange = guarded(() => { own = +$('voice').value; curve = []; ratings.clear(); savePiece(); fitVoiceRange(); return restart(); });
+// Stimmfarben wie in der App (SwiftUI pink, orange, teal, indigo, green, brown, purple, mint; hell und dunkel)
+const VOICE_COLORS = { light: ['#ff2d55', '#ff9500', '#30b0c7', '#5856d6', '#34c759', '#a2845e', '#af52de', '#00c7be'],
+  dark: ['#ff375f', '#ff9f0a', '#40c8e0', '#5e5ce6', '#30d158', '#ac8e68', '#bf5af2', '#63e6e2'] };
+const darkMode = matchMedia('(prefers-color-scheme: dark)');
+const voiceColor = i => (darkMode.matches ? VOICE_COLORS.dark : VOICE_COLORS.light)[i % 8];
+const voiceText = v => v.label + (v.accompaniment ? ' (Begleitung)' : '');
+function dot(i) { const d = document.createElement('span'); d.className = 'dot'; d.style.background = voiceColor(i); return d; }
+function voiceButton() {
+  const v = score?.voices[own];
+  $('voiceBtn').replaceChildren(...(v ? [dot(own), voiceText(v), ' ▾'] : []));
+  $('ownDot').style.background = v ? voiceColor(own) : 'transparent';
+}
+darkMode.addEventListener?.('change', voiceButton);
+$('voiceBtn').onclick = () => {
+  if (!score) return;
+  $('voiceList').replaceChildren(...score.voices.map((v, i) => {
+    const b = document.createElement('button'), mark = document.createElement('span');
+    mark.className = 'check'; mark.textContent = i === own ? '✓' : '';
+    b.append(dot(i), voiceText(v), mark);
+    b.onclick = () => { $('voiceDialog').close(); if (i !== own) { $('voice').value = i; $('voice').onchange(); } };
+    return b;
+  }));
+  $('voiceDialog').showModal();
+};
+$('voiceDialog').onclick = e => { if (e.target === $('voiceDialog')) $('voiceDialog').close(); };   // daneben tippen schließt
+$('voice').onchange = guarded(() => { own = +$('voice').value; voiceButton(); curve = []; ratings.clear(); savePiece(); fitVoiceRange(); return restart(); });
 $('tempo').oninput = () => { $('tempoText').textContent = `${$('tempo').value} %`; };
 $('tempo').onchange = guarded(() => { savePiece(); return restart(); });
 for (const id of ['ownVol', 'others', 'ownMute', 'othersMute', 'recMute']) $(id).oninput = levels;
