@@ -97,7 +97,7 @@ export function initEar(api) {
     const pool = options.length > 1 ? options.filter(m => m !== target) : options;
     let r = Math.random() * Math.max(pool.reduce((a, m) => a + chance(m), 0), 1e-9), pick = pool.at(-1);
     for (const m of pool) { r -= chance(m); if (r < 0) { pick = m; break; } }
-    target = pick; searchStart = null; decisionStart = null; showName = false; showDirection = false; playTone = false;
+    target = pick; searchStart = null; decisionStart = null; showDirection = false; playTone = false;   // Tonname bleibt an, bis man ihn ausschaltet
     play();
   }
   /** Kurz (Achtel) – lang (Viertel), danach auf den gesungenen Ton warten. Vom Blatt ohne Klavierton: nur zeigen. */
@@ -188,7 +188,18 @@ export function initEar(api) {
   /** Notenzeile mit Schlüssel und einer Note (Stammton) samt Hilfslinien. */
   function drawStaff(items) {
     const { g, w, h } = canvas2d($('earStaff')), fg = css('--fg') || '#000', gap = Math.min(12, h / 12);
-    const bottom = h / 2 + 2 * gap, left = 6, right = w - 6;
+    const step = m => { const o = Math.floor(m / 12), pc = ((m % 12) + 12) % 12; return o * 7 + NATURAL.indexOf(pc); };
+    // Unterste Linie: Bass G2, Violin E4, Violin 8 (klingt eine Oktave tiefer) E3
+    const base = step({ bass: 43, treble: 64, treble8: 52 }[clef]);
+    // Notenzeile mittig; liegt eine Note weit darüber oder darunter, rückt die Zeile, damit sie sichtbar bleibt
+    let bottom = h / 2 + 2 * gap;
+    for (const it of items) {
+      const s = step(it.midi) - base, margin = gap * 0.9;
+      bottom = Math.max(bottom, margin + s * gap / 2);          // Notenkopf nicht über den oberen Rand
+      bottom = Math.min(bottom, h - margin + s * gap / 2);      // … und nicht unter den unteren
+    }
+    bottom = Math.min(h - 3, Math.max(4 * gap + 3, bottom));
+    const left = 6, right = w - 6;
     g.strokeStyle = fg; g.fillStyle = fg; g.lineWidth = 1;
     for (let i = 0; i < 5; i++) { const y = bottom - i * gap; g.beginPath(); g.moveTo(left, y); g.lineTo(right, y); g.stroke(); }
     g.textAlign = 'center'; g.textBaseline = 'alphabetic';
@@ -197,15 +208,17 @@ export function initEar(api) {
       g.font = `${gap * 6.2}px serif`; g.fillText('𝄞', left + gap * 1.5, bottom + gap * 1.05);
       if (clef === 'treble8') { g.font = `bold ${gap * 1.1}px system-ui`; g.fillText('8', left + gap * 1.5, bottom + gap * 2.6); }
     }
-    // Unterste Linie: Bass G2, Violin E4, Violin 8 (klingt eine Oktave tiefer) E3
-    const step = m => { const o = Math.floor(m / 12), pc = ((m % 12) + 12) % 12; return o * 7 + NATURAL.indexOf(pc); };
-    const base = step({ bass: 43, treble: 64, treble8: 52 }[clef]);
     for (const it of items) {
       const s = step(it.midi) - base, y = bottom - s * gap / 2, x = w * 0.62;
       g.strokeStyle = fg; g.lineWidth = 1.2;
       for (let l = -2; l >= s; l -= 2) { const ly = bottom - l * gap / 2; g.beginPath(); g.moveTo(x - gap * 1.1, ly); g.lineTo(x + gap * 1.1, ly); g.stroke(); }
       for (let l = 10; l <= s; l += 2) { const ly = bottom - l * gap / 2; g.beginPath(); g.moveTo(x - gap * 1.1, ly); g.lineTo(x + gap * 1.1, ly); g.stroke(); }
       g.fillStyle = it.color; g.beginPath(); g.ellipse(x, y, gap * 0.66, gap * 0.48, -0.35, 0, 2 * Math.PI); g.fill();
+      // Hals: bis zur Mittellinie nach oben (rechts am Kopf), darüber nach unten (links); mindestens bis zur Mittellinie
+      const up = s < 4, sx = up ? x + gap * 0.6 : x - gap * 0.6, mid = bottom - 2 * gap;
+      const end = up ? Math.min(y - gap * 3.5, mid) : Math.max(y + gap * 3.5, mid);
+      g.strokeStyle = it.color; g.lineWidth = Math.max(1.2, gap * 0.11);
+      g.beginPath(); g.moveTo(sx, y + (up ? -gap * 0.15 : gap * 0.15)); g.lineTo(sx, end); g.stroke();
     }
   }
   function staffItems() {

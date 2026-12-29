@@ -133,20 +133,14 @@ async function loadPiano() {
 }
 
 /**
- * Wählt den Ausgang. iOS senkt bei Echounterdrückung „anderen“ Ton ab, sobald jemand singt. Versuch: Ton als
- * MediaStream abspielen wie die Gegenseite eines Telefonats, dann zählt er hoffentlich nicht als „anderer“ Ton.
+ * Setzt den Ausgang. (Der Versuch mit dem „Telefonkanal“ gegen das Absenken bei Echounterdrückung knatterte am
+ * iPhone und ist entfernt, 2026-12-29.)
  */
 async function route() {
   if (!ctx) return;
-  const call = !!stream && $('ec').checked && $('call').checked;
-  if (call && !callSink) {
-    callSink = ctx.createMediaStreamDestination();
-    callPlayer = new Audio(); callPlayer.srcObject = callSink.stream;
-  }
-  if (call) await callPlayer.play(); else callPlayer?.pause();
-  const target = call ? callSink : ctx.destination;
-  if (target !== out) log(`Ausgabe: ${call ? 'Telefonkanal' : 'normal'}`);
-  out = target;
+  callPlayer?.pause(); callSink = callPlayer = null;
+  if (out !== ctx.destination && out) log('Ausgabe: normal');
+  out = ctx.destination;
   if (playing) { bus.disconnect(); bus.connect(out); }
 }
 
@@ -567,7 +561,7 @@ function onFrame(f) {
 }
 
 // ---------- Messungen ----------
-const LOCKED = ['btMeasure', 'voiceBtn', 'latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'call', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
+const LOCKED = ['btMeasure', 'voiceBtn', 'latency', 'echo', 'play', 'mic', 'input', 'extra', 'ec', 'rewind', 'barBack', 'seek', 'loop', 'voice', 'libOpen'];
 // Während einer Messung zeigt ihr Knopf „Messung läuft …“ mit Fortschritt, danach kurz das Ergebnis.
 let measuring = null;
 const progress = text => { if (measuring) measuring.b.textContent = `Messung läuft … ${text}`; };
@@ -1107,7 +1101,6 @@ function showTab(earTab) {
 $('tabScore').onclick = () => showTab(false);
 $('tabEar').onclick = () => showTab(true);
 $('save').onclick = guarded(saveTake);
-$('call').onchange = guarded(route);
 
 // ---------- Chor-Aufnahme (nur auf diesem Gerät) ----------
 const minutes = t => `${Math.floor(t / 60)}:${String(Math.round(t % 60)).padStart(2, '0')}`;
