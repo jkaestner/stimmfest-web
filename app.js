@@ -67,7 +67,7 @@ function healAudio(reason) {
       log(`Audio-Uhr steht (${reason}, Zustand ${ctx.state}), Audio wird neu aufgebaut`);
       const hadMic = !!stream;
       if (playing) pause();
-      stopMic();
+      if (hadMic) stopMic();   // ein gerade startendes Mikrofon nicht abbrechen, es nimmt die neue Audioumgebung
       callPlayer?.pause(); callSink = callPlayer = null; out = null;
       const old = ctx; old.onstatechange = null; old.close().catch(() => {});
       createAudio();
@@ -193,39 +193,66 @@ let lastPhones = null, deviceTimer = null;
 navigator.mediaDevices?.addEventListener?.('devicechange', () => {
   suspect = true;
   clearTimeout(deviceTimer);
-  deviceTimer = setTimeout(guarded(async () => { if (busy) return; if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); }), 600);
+  deviceTimer = setTimeout(guarded(async () => {
+    if (busy || micStarting) return;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    // Das Einschalten selbst löst am iPhone Gerätewechsel aus: nur neu starten, wenn sich wirklich etwas geändert hat
+    if (stream && deviceSig(devices) !== micDevices) return startMic();
+    if (!stream) applyPhones(devices);
+  }), 600);
 });
 
+// Einschalten nur einmal zugleich: Ein zweiter Aufruf (Gerätewechsel, Neuaufbau des Audios, Antippen) bricht einen
+// laufenden ab. Sonst stoppte er dessen Stream mittendrin („createMediaStreamSource must be an instance of
+// MediaStream“, am iPhone gesehen) oder es entstanden zwei Abgriffe nebeneinander.
+let micGen = 0, micStarting = false, micDevices = '';
+const deviceSig = devices => devices.map(d => d.kind + d.deviceId + d.label).join('|');
 async function startMic() {
   take = null; $('save').disabled = true;
   if (!navigator.mediaDevices) throw new Error('Mikrofon braucht eine HTTPS-Adresse.');
   stopMic();
+  const gen = ++micGen;
+  micStarting = true;
+  try { await openMic(gen); } finally { if (gen === micGen) micStarting = false; }
+}
+async function openMic(gen) {
+  let st = null;
+  const stale = () => { if (gen === micGen) return false; st?.getTracks().forEach(t => t.stop()); return true; };
   if (navigator.audioSession) navigator.audioSession.type = 'auto';
   const open = deviceId => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: $('ec').checked, noiseSuppression: false, autoGainControl: false, ...(deviceId && { deviceId: { exact: deviceId } }) } });
   const choice = $('input').value;
   applyPhones(await navigator.mediaDevices.enumerateDevices());
-  stream = await open(choice);
+  st = await open(choice);
+  if (stale()) return;
   // Gerätenamen gibt es erst nach der Erlaubnis
-  const devices = await navigator.mediaDevices.enumerateDevices();
+  let devices = await navigator.mediaDevices.enumerateDevices();
+  if (stale()) return;
   const inputs = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
   if (applyPhones(devices)) {   // jetzt erst erkannt: mit passender Echounterdrückung neu öffnen
-    stream.getTracks().forEach(t => t.stop());
-    stream = await open(choice);
+    st.getTracks().forEach(t => t.stop());
+    st = await open(choice);
+    if (stale()) return;
   }
   // „automatisch“ ohne Echounterdrückung: eingebautes Mikrofon statt Headset. Safari nimmt sonst das Mikrofon von
   // Bluetooth-Kopfhörern (Telefonqualität bis 8 kHz, eigene Geräuschunterdrückung, am iPhone gemessen rund 30 dB
   // leiser). Wie in der App; der Ton bleibt dabei in den Kopfhörern (vom User am iPhone bestätigt).
   const builtIn = inputs.find(d => BUILT_IN.test(d.label));
-  if (!choice && !$('ec').checked && builtIn && stream.getAudioTracks()[0]?.getSettings().deviceId !== builtIn.deviceId
-      && !BUILT_IN.test(stream.getAudioTracks()[0]?.label ?? '')) {
-    log(`Statt „${stream.getAudioTracks()[0]?.label}“ eingebautes Mikrofon „${builtIn.label}“`);
-    stream.getTracks().forEach(t => t.stop());
-    stream = await open(builtIn.deviceId);
+  if (!choice && !$('ec').checked && builtIn && st.getAudioTracks()[0]?.getSettings().deviceId !== builtIn.deviceId
+      && !BUILT_IN.test(st.getAudioTracks()[0]?.label ?? '')) {
+    log(`Statt „${st.getAudioTracks()[0]?.label}“ eingebautes Mikrofon „${builtIn.label}“`);
+    st.getTracks().forEach(t => t.stop());
+    st = await open(builtIn.deviceId);
+    if (stale()) return;
   }
   $('input').replaceChildren(new Option('automatisch', ''), ...inputs.map(d => new Option(d.label, d.deviceId)));
   $('input').value = inputs.some(d => d.deviceId === choice) ? choice : '';
   await ensureAudio();
   if (workletCtx !== ctx) { await ctx.audioWorklet.addModule('capture-worklet.js'); workletCtx = ctx; }
+  if (stale()) return;
+  devices = await navigator.mediaDevices.enumerateDevices();
+  if (stale()) return;
+  micDevices = deviceSig(devices);
+  stream = st;
   if (!worker) {
     worker = new Worker('pitch-worker.js');
     worker.onmessage = ({ data }) => onFrame(data);
@@ -251,6 +278,7 @@ async function startMic() {
   await route();
 }
 function stopMic() {
+  micGen++; micStarting = false;
   stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
   source?.disconnect(); capture?.disconnect();
   stream = source = capture = null; lastFrame = null;
@@ -1453,4 +1481,4 @@ show(demoScore());
 })().catch(e => log(`Gespeicherte Stücke nicht lesbar: ${e.message}`));
 draw();
 navigator.serviceWorker?.register('sw.js').catch(e => log(`Offline-Betrieb nicht verfügbar: ${e.message}`));
-export const debug = { get rec() { return rec; }, get view() { return view; }, get syncView() { return syncView; }, get scale() { return scale; }, get mixRec() { return mixRec; }, library, get baseScore() { return baseScore; }, get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; } };
+export const debug = { get rec() { return rec; }, get view() { return view; }, get syncView() { return syncView; }, get scale() { return scale; }, get mixRec() { return mixRec; }, library, get baseScore() { return baseScore; }, get pitch() { return [pitchLo, pitchHi]; }, get curve() { return curve; }, get score() { return score; }, get playing() { return playing; }, get loop() { return loop; }, set loop(v) { loop = v; }, ratings, roundTrip, show, loadScore, play, pause, positionAt: t => positionAt(t), get ctx() { return ctx; }, get position() { return position; }, onFrame: f => onFrame(f), set stream(v) { stream = v; }, get stream() { return stream; }, get micStarting() { return micStarting; } };
