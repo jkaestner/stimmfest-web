@@ -180,7 +180,7 @@ function detectPhones(devices) {
 function applyPhones(devices) {
   if (busy) return false;
   const mode = $('phones').value, found = detectPhones(devices);
-  phones = mode === 'ja' ? { on: true, name: '' } : mode === 'nein' ? { on: false, name: '' } : found;
+  phones = mode === 'ja' ? { on: true, name: found.on ? found.name : '' } : mode === 'nein' ? { on: false, name: '' } : found;
   if (mode === 'auto' && found.how && (found.on !== lastPhones?.on || found.name !== lastPhones?.name)) log(`Kopfhörer: ${found.on ? `ja („${found.name}“, erkannt am ${found.how})` : `nein (Ausgang „${found.name}“)`}`);
   lastPhones = found;
   loadExtra();
@@ -296,7 +296,9 @@ function stopMic() {
 
 // ---------- Wiedergabe ----------
 const extraDelay = () => $('extra').value / 1000;   // Bluetooth-Kopfhörer: meldet der Browser nicht
-const outputDelay = () => (ctx?.outputLatency || ctx?.baseLatency || 0) + extraDelay();
+// Nach einer Bluetooth-Messung gilt deren Wert (gesamt minus Mikrofon) unabhängig davon, was der Browser gerade
+// als outputLatency meldet: am iPhone mit denselben Kopfhörern mal 112 ms, nach einem Neuaufbau 10 ms.
+const outputDelay = () => { const r = btRecord(); return r?.rt != null ? Math.max(0, r.rt - inputLatency()) : (ctx?.outputLatency || ctx?.baseLatency || 0) + extraDelay(); };
 const modeKey = () => $('ec').checked ? 'mit' : 'ohne';
 const totalDelay = () => btRecord()?.rt ?? (roundTrip[modeKey()] ?? roundTrip.ohne ?? outputDelay() - extraDelay() + 0.03) + extraDelay();
 const segEnd = s => s.at + (s.to - s.from) / playing.rate;
@@ -645,6 +647,17 @@ async function measureBluetooth() {
   $('ec').checked = false;
   setText('live', 'Ohrhörer ans Mikrofon unten halten, bitte still sein …');
   await startMic(); await sleep(800);
+  // Gemessen werden muss mit dem Mikrofon des Geräts; das der Kopfhörer hört ihren eigenen Ton nicht
+  let restoreInput = null;
+  const label = stream?.getAudioTracks()[0]?.label ?? '';
+  if (!BUILT_IN.test(label)) {
+    const builtIn = [...$('input').options].find(o => o.value && BUILT_IN.test(o.textContent));
+    if (builtIn) {
+      restoreInput = $('input').value; $('input').value = builtIn.value;
+      log(`Bluetooth-Messung: statt „${label}“ mit „${builtIn.textContent}“`);
+      await startMic(); await sleep(800);
+    } else log(`Bluetooth-Messung: kein eingebautes Mikrofon gefunden, gemessen wird mit „${label}“`);
+  }
   if (!phones.on) log('Bluetooth-Messung: keine Kopfhörer erkannt, gemessen wird trotzdem');
   const chirp = makeChirp(ctx.sampleRate), audio = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
   audio.copyToChannel(chirp, 0);
@@ -664,6 +677,7 @@ async function measureBluetooth() {
     const hit = findChirp(x.subarray(skip), chirp);
     if (hit.match > 0.25) delays.push(begin + (skip + hit.offset) / ctx.sampleRate - at);
   }
+  if (restoreInput != null) $('input').value = restoreInput;
   if (delays.length < 4) {
     log(`Bluetooth-Verzögerung: nicht messbar (${delays.length}/8 erkannt)`);
     throw new Error('Bluetooth-Verzögerung nicht messbar: Ohrhörer näher ans Mikrofon unten halten, Lautstärke erhöhen und noch einmal messen.');
@@ -1040,8 +1054,9 @@ $('input').onchange = guarded(() => { if (stream) return startMic(); });
 // Bluetooth-Ausgleich: je Ausgabegerät gespeichert (Name der Kopfhörer, sonst „Lautsprecher“); vor der Erkennung
 // gilt der zuletzt benutzte Wert. Gemessen wird zusätzlich die Gesamtverzögerung (für die Bewertung).
 const btKey = () => phones.on ? phones.name || 'Kopfhörer' : lastPhones?.how ? 'Lautsprecher' : null;
-function btStore() { try { return JSON.parse(localStorage.getItem('stimmfest.bt')) ?? { devices: {} }; } catch { return { devices: {} }; } }
-function btSave(st) { try { localStorage.setItem('stimmfest.bt', JSON.stringify(st)); } catch {} }
+let btCache = null;
+function btStore() { if (!btCache) try { btCache = JSON.parse(localStorage.getItem('stimmfest.bt')); } catch {} return btCache ??= { devices: {} }; }
+function btSave(st) { btCache = st; try { localStorage.setItem('stimmfest.bt', JSON.stringify(st)); } catch {} }
 function btRecord() { const k = btKey(); return k ? btStore().devices[k] : null; }
 function showExtra(v) { $('extra').value = v; $('extraText').textContent = `${$('extra').value} ms`; }
 let extraKey;
