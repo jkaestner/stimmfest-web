@@ -214,7 +214,7 @@ navigator.mediaDevices?.addEventListener?.('devicechange', () => {
 // Einschalten nur einmal zugleich: Ein zweiter Aufruf (Gerätewechsel, Neuaufbau des Audios, Antippen) bricht einen
 // laufenden ab. Sonst stoppte er dessen Stream mittendrin („createMediaStreamSource must be an instance of
 // MediaStream“, am iPhone gesehen) oder es entstanden zwei Abgriffe nebeneinander.
-let micGen = 0, micStarting = false, micDevices = '';
+let micGen = 0, micStarting = false, micDevices = '', loggedDevices = '';
 const deviceSig = devices => devices.map(d => d.kind + d.deviceId + d.label).join('|');
 async function startMic() {
   take = null; $('save').disabled = true;
@@ -281,6 +281,9 @@ async function openMic(gen) {
   track.onmute = () => log('Mikrofon vom System stumm geschaltet');
   track.onunmute = () => log('Mikrofon wieder aktiv');
   log(`Mikrofon an: „${track.label}“, Echounterdrückung ${s.echoCancellation}, Rauschunterdrückung ${s.noiseSuppression}, ${ctx.sampleRate} Hz`);
+  // Gerätenamen einmal je Gerätestand ins Protokoll (Android nennt sie anders als iOS; zum Erkennen des eingebauten Mikrofons)
+  const names = kind => devices.filter(d => d.kind === kind).map(d => `„${d.label || '?'}“${kind === 'audioinput' && d.deviceId === s.deviceId ? ' ✓' : ''}`).join(', ');
+  if (micDevices !== loggedDevices) { loggedDevices = micDevices; log(`Geräte – Eingänge: ${names('audioinput')}; Ausgänge: ${names('audiooutput') || 'keine gemeldet'}`); }
   log(`Vom Browser gemeldet: baseLatency ${ms(ctx.baseLatency)}, outputLatency ${ms(ctx.outputLatency)}`);
   micButton(true); phonesLine();
   $('ecHint').hidden = $('ec').checked || phones.on;
