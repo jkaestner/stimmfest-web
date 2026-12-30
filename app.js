@@ -1085,7 +1085,7 @@ $('fitOwn').onclick = () => fitOwnVoice();
 $('fitRange').onclick = () => fitVoiceRange();
 for (const id of ['rangeLow', 'rangeHigh']) {
   const keep = { rangeLow: 40, rangeHigh: 65 }[id];   // wie in der App: E2–F4
-  $(id).replaceChildren(...Array.from({ length: 61 }, (_, i) => new Option(noteName(i + 28), i + 28)));
+  $(id).replaceChildren(...Array.from({ length: 61 }, (_, i) => new Option(noteName(88 - i), 88 - i)));   // hohe Töne oben
   $(id).value = localStorage.getItem(`stimmfest.${id}`) ?? keep;
   $(id).onchange = () => { try { localStorage.setItem(`stimmfest.${id}`, $(id).value); } catch {} fitVoiceRange(); ear?.render(); };
 }
