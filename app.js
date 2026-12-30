@@ -283,6 +283,11 @@ async function openMic(gen) {
   source = ctx.createMediaStreamSource(stream);
   capture = new AudioWorkletNode(ctx, 'capture', { channelCount: 1, channelCountMode: 'explicit' });
   capture.port.onmessage = ({ data }) => {
+    if (perf) {
+      const dur = data.samples.length / ctx.sampleRate;
+      if (perf.lastEnd != null && data.endTime - perf.lastEnd > dur * 1.5) { perf.gaps++; perf.gapMs += (data.endTime - perf.lastEnd - dur) * 1000; }
+      perf.lastEnd = data.endTime; perf.chunks++;
+    }
     if (rawTap) rawTap.push({ samples: data.samples.slice(), endTime: data.endTime });
     record(data);
     worker.postMessage(data, [data.samples.buffer]);
@@ -391,6 +396,7 @@ async function play(from = position, { countIn = $('countIn').checked } = {}) {
   bus.connect(out);
   mixRec = ctx.createGain(); mixRec.connect(out);   // Aufnahme ohne die Reserve der Notenstimmen
   const rate = tempoRate(), lead = countIn ? countBar(from) : null;
+  perfStart();
   playing = { rate, from, loop: loop && { ...loop }, segs: [], recs: [] };
   levels();
   const at = ctx.currentTime + 0.15 + (lead ? lead.length / rate : 0);
@@ -486,6 +492,7 @@ function pause() {
   if (loop && position >= loop.b - 0.05) position = loop.a;
   for (const r of playing.recs) try { r.stop(ctx.currentTime + 0.05); } catch {}
   clearInterval(timer); playing = null;
+  perfReport();
   const old = bus; old.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => old.disconnect(), 100);
   const oldRec = mixRec; oldRec.gain.setTargetAtTime(0, ctx.currentTime, 0.01); setTimeout(() => oldRec.disconnect(), 100);
   $('play').textContent = 'Start';
@@ -559,6 +566,10 @@ async function saveTake() {
 function onFrame(f) {
   listeners.forEach(l => l(f));
   if (!stream) return;
+  if (perf && ctx) {
+    const lag = ctx.currentTime - f.time;
+    perf.n++; perf.cost += f.cost ?? 0; perf.costMax = Math.max(perf.costMax, f.cost ?? 0); perf.lag += lag; perf.lagMax = Math.max(perf.lagMax, lag);
+  }
   lastFrame = f;
   const db = 20 * Math.log10(f.level + 1e-9);
   meterDb = Math.max(db, meterDb - 0.6);   // fällt um 30 dB/s ab, damit die Anzeige nicht flackert
@@ -770,8 +781,44 @@ function lyricVoice() {
 function draw() {
   requestAnimationFrame(draw);
   if (!score) return;
+  const t0 = performance.now();
   try { drawRoll(); drawSync(); } catch (e) { console.error(e); }
+  if (perf) {
+    const t1 = performance.now();
+    if (perf.lastRaf) perf.maxGap = Math.max(perf.maxGap, t0 - perf.lastRaf);
+    perf.lastRaf = t0; perf.frames++; perf.drawMs += t1 - t0;
+  }
 }
+
+// ---------- Leistung (für langsame Geräte): je Wiedergabe sammeln, beim Anhalten ins Protokoll ----------
+let perf = null;
+const stats = () => ctx?.playoutStats;   // Chrome: Aussetzer der Tonausgabe, falls vorhanden
+function perfStart() {
+  const p = stats();
+  perf = { wall: performance.now(), audio: ctx.currentTime, frames: 0, drawMs: 0, maxGap: 0, lastRaf: 0, longN: 0, longMs: 0,
+    chunks: 0, gaps: 0, gapMs: 0, lastEnd: null, n: 0, cost: 0, costMax: 0, lag: 0, lagMax: 0,
+    fallback0: p?.fallbackFramesDuration ?? null, fallbackN0: p?.fallbackFramesEvents ?? null };
+}
+function perfReport() {
+  const p = perf; perf = null;
+  if (!p) return;
+  const secs = (performance.now() - p.wall) / 1000;
+  if (secs < 3) return;
+  const r = x => Math.round(x), parts = [];
+  parts.push(`Bild ${(p.frames / secs).toFixed(0)}/s (längste Pause ${r(p.maxGap)} ms, Zeichnen ⌀ ${(p.drawMs / Math.max(1, p.frames)).toFixed(1)} ms)`);
+  if (longTasks) parts.push(`lange Aufgaben ${p.longN} (${r(p.longMs)} ms)`);
+  if (p.chunks) parts.push(`Mikrofon: ${p.gaps} Lücken (${r(p.gapMs)} ms) in ${p.chunks} Abschnitten`);
+  if (p.n) parts.push(`Tonerkennung ⌀ ${(p.cost / p.n).toFixed(1)} ms je Messung (max ${r(p.costMax)}), Verzug ⌀ ${r(p.lag / p.n * 1000)} ms (max ${r(p.lagMax * 1000)})`);
+  parts.push(`Audio-Uhr ${(ctx.currentTime - p.audio).toFixed(1)} s in ${secs.toFixed(1)} s`);
+  const st = stats();
+  if (st && p.fallback0 != null) parts.push(`Ton-Aussetzer ${(st.fallbackFramesEvents ?? 0) - p.fallbackN0} (${r((st.fallbackFramesDuration - p.fallback0))} ms)`);
+  log(`Leistung (${secs.toFixed(0)} s): ${parts.join('; ')}`);
+}
+let longTasks = false;
+try {
+  new PerformanceObserver(list => { if (perf) for (const e of list.getEntries()) { perf.longN++; perf.longMs += e.duration; } }).observe({ type: 'longtask', buffered: false });
+  longTasks = true;
+} catch {}
 function drawRoll() {
   const w = canvas.clientWidth, h = canvas.clientHeight, d = devicePixelRatio || 1;
   if (canvas.width !== Math.round(w * d) || canvas.height !== Math.round(h * d)) { canvas.width = Math.round(w * d); canvas.height = Math.round(h * d); }
@@ -1679,6 +1726,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 log(navigator.userAgent);
+log(`Gerät: ${navigator.hardwareConcurrency ?? '?'} Prozessorkerne${navigator.deviceMemory ? `, ${navigator.deviceMemory} GB Speicher` : ''}`);
 log(`Als App gestartet: ${matchMedia('(display-mode: standalone)').matches ? 'ja' : 'nein'}, HTTPS: ${isSecureContext ? 'ja' : 'nein'}`);
 show(demoScore());
 // Zuletzt benutztes Stück wieder öffnen; Speicher als dauerhaft anmelden (sonst darf iOS ihn räumen)
