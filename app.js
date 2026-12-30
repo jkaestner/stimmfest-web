@@ -1619,18 +1619,41 @@ $('newFolder').onclick = guarded(async () => {
   if ((await library.folders()).includes(path)) throw new Error(`Einen Ordner „${name}“ gibt es hier schon.`);
   await library.addFolder(path); await fillLibrary();
 });
-$('file').onchange = guarded(async () => {
-  const files = [...$('file').files]; $('file').value = '';
-  if (!files.length) return;
-  // Erst prüfen, ob die Datei lesbar ist, dann im aktuellen Ordner speichern
+/** Stücke prüfen (lesbar?), im Ordner speichern, das letzte öffnen. */
+async function importScores(files, folder) {
   for (const f of files) {
     const s = await loadScore(f);
-    await library.save(f, libFolder).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
+    await library.save(f, folder).catch(e => log(`Speichern fehlgeschlagen: ${e.message}`));
     if (f === files.at(-1)) { show(s); await library.touch(f.name); await loadRecording(f.name); }
   }
   await fillLibrary();
+}
+$('file').onchange = guarded(async () => {
+  const files = [...$('file').files]; $('file').value = '';
+  if (!files.length) return;
+  await importScores(files, libFolder);
   if (files.length === 1) $('libDialog').close();
 });
+/** Über das „Teilen“-Menü von Android geschickte Dateien (vom Service Worker abgelegt) importieren. */
+async function importShared() {
+  if (!new URLSearchParams(location.search).has('geteilt')) return false;
+  history.replaceState(null, '', location.pathname);
+  const inbox = await caches.open('stimmfest-share'), files = [];
+  for (const k of await inbox.keys()) {
+    const r = await inbox.match(k);
+    files.push(new File([await r.blob()], decodeURIComponent(r.headers.get('X-Name') ?? 'Stück.mxl')));
+    await inbox.delete(k);
+  }
+  if (!files.length) { log('Teilen: keine Datei angekommen'); return false; }
+  log(`Geteilt: ${files.map(f => `„${f.name}“`).join(', ')}`);
+  const ok = [];
+  for (const f of files) {
+    try { await loadScore(f); ok.push(f); } catch (e) { fail(new Error(`„${f.name}“ ist kein lesbares Stück (MusicXML/.mxl): ${e.message}`)); }
+  }
+  if (!ok.length) return false;
+  await importScores(ok, '');
+  return true;
+}
 $('latency').onclick = guarded(() => measure(measureLatency, 'latency'));
 $('echo').onclick = guarded(() => measure(measureEcho, 'echo'));
 $('copy').onclick = guarded(async () => { await navigator.clipboard.writeText($('log').textContent); $('copy').textContent = 'Kopiert'; setTimeout(() => { $('copy').textContent = 'Protokoll kopieren'; }, 1500); });
@@ -1655,6 +1678,7 @@ show(demoScore());
 // Zuletzt benutztes Stück wieder öffnen; Speicher als dauerhaft anmelden (sonst darf iOS ihn räumen)
 (async () => {
   navigator.storage?.persist?.().then(p => log(`Dauerhafter Speicher: ${p ? 'ja' : 'nein'}`));
+  if (await importShared().catch(e => { fail(e); return false; })) return;
   const items = (await library.list()).sort((a, b) => b.used - a.used);
   if (items.length) await openPiece(items[0].name);
 })().catch(e => log(`Gespeicherte Stücke nicht lesbar: ${e.message}`));

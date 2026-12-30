@@ -1,3 +1,50 @@
-{ "name": "Stimmfest", "short_name": "Stimmfest Web", "lang": "de", "start_url": "./", "scope": "./", "display": "standalone",
-  "background_color": "#ffffff", "theme_color": "#ffffff",
-  "icons": [ { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" }, { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }, { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" } ] }
+{
+ "name": "Stimmfest",
+ "short_name": "Stimmfest Web",
+ "lang": "de",
+ "start_url": "./",
+ "scope": "./",
+ "display": "standalone",
+ "background_color": "#ffffff",
+ "theme_color": "#ffffff",
+ "icons": [
+  {
+   "src": "icon-180.png",
+   "sizes": "180x180",
+   "type": "image/png"
+  },
+  {
+   "src": "icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png"
+  },
+  {
+   "src": "icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png"
+  }
+ ],
+ "share_target": {
+  "action": "./share",
+  "method": "POST",
+  "enctype": "multipart/form-data",
+  "params": {
+   "files": [
+    {
+     "name": "files",
+     "accept": [
+      ".mxl",
+      ".musicxml",
+      ".xml",
+      "application/vnd.recordare.musicxml",
+      "application/vnd.recordare.musicxml+xml",
+      "application/xml",
+      "text/xml",
+      "application/zip",
+      "application/octet-stream"
+     ]
+    }
+   ]
+  }
+ }
+}
