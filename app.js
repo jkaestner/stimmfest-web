@@ -1619,6 +1619,12 @@ $('newFolder').onclick = guarded(async () => {
   if ((await library.folders()).includes(path)) throw new Error(`Einen Ordner „${name}“ gibt es hier schon.`);
   await library.addFolder(path); await fillLibrary();
 });
+// Android: Ohne „accept“ bietet die Dateiauswahl teils nur Kamera und Fotos an (vom User gesehen). Mit Dateitypen öffnet
+// sie die Dateiablage. Nicht am iPhone: Dort könnten unbekannte Endungen wie .mxl ausgegraut werden.
+if (/Android/.test(navigator.userAgent)) {
+  $('file').accept = '.mxl,.musicxml,.xml,application/vnd.recordare.musicxml,application/vnd.recordare.musicxml+xml,application/xml,text/xml,application/zip,application/octet-stream';
+  $('recFile').accept = '.mp3,.m4a,.wav,.aac,.json,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav,audio/aac,application/json,application/octet-stream';
+}
 /** Stücke prüfen (lesbar?), im Ordner speichern, das letzte öffnen. */
 async function importScores(files, folder) {
   for (const f of files) {
