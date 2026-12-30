@@ -176,7 +176,10 @@ function micOptions(inputs) {
 }
 const SPEAKER = /lautsprecher|empfänger|hörmuschel|speaker|receiver|earpiece|integriert|built-in|internal/i;
 const isApple = /iPhone|iPad/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
-const ecWanted = () => (localStorage.getItem('stimmfest.ec') ?? (isApple ? '1' : '0')) === '1';
+// iPhone/iPad ohne Kopfhörer: immer mit Echounterdrückung. Ohne sie kommt der Ton bei eingeschaltetem Mikrofon aus
+// der Hörmuschel (mehrfach am iPhone gesehen; User: „Die Ohrmuschel sollte nie verwendet werden“).
+const ecWanted = () => isApple || (localStorage.getItem('stimmfest.ec') ?? '0') === '1';
+if (isApple) document.getElementById('ecLabel').textContent = 'Echounterdrückung ohne Kopfhörer (am iPhone immer an, sonst käme der Ton aus der Hörmuschel)';
 let phones = { on: false, name: '' };
 /** Kopfhörer erkennen: am Namen des Standard-Ausgangs (Safari nennt ihn nach der Mikrofon-Erlaubnis, z. B.
  *  „Standard - Lautsprecher“), sonst an einem zusätzlichen Mikrofon (Headset), sonst an Bluetooth-typischer Verzögerung. */
@@ -199,7 +202,7 @@ function applyPhones(devices) {
   lastPhones = found;
   loadExtra();
   const want = phones.on ? false : ecWanted(), changed = $('ec').checked !== want;
-  $('ec').checked = want; $('ec').disabled = phones.on;
+  $('ec').checked = want; $('ec').disabled = phones.on || isApple;
   phonesLine(found.how);
   $('ecHint').hidden = !stream || $('ec').checked || phones.on;
   return changed;
@@ -611,6 +614,7 @@ async function measure(f, id) {
     setTimeout(() => { if (!measuring) b.textContent = label; }, 5000);
     pause(); rawTap = null; busy = false; $('ec').checked = before; setText('live', '');
     for (const id of LOCKED) $(id).disabled = false;
+    $('ec').disabled = phones.on || isApple;
     if (hadMic) await startMic(); else { stopMic(); await route(); }
   }
 }
@@ -1115,7 +1119,7 @@ $('call').checked = localStorage.getItem('stimmfest.call') === '1';
 $('call').onchange = guarded(() => { localStorage.setItem('stimmfest.call', $('call').checked ? '1' : '0'); return route(); });
 $('ec').onchange = guarded(() => { try { localStorage.setItem('stimmfest.ec', $('ec').checked ? '1' : '0'); } catch {} if (stream) return startMic(); });
 $('phones').onchange = guarded(async () => { if (stream) return startMic(); applyPhones(await navigator.mediaDevices.enumerateDevices()); });
-$('ec').checked = ecWanted();
+$('ec').checked = ecWanted(); $('ec').disabled = isApple;
 $('input').onchange = guarded(() => { if (stream) return startMic(); });
 // Bluetooth-Ausgleich: je Ausgabegerät gespeichert (Name der Kopfhörer, sonst „Lautsprecher“); vor der Erkennung
 // gilt der zuletzt benutzte Wert. Gemessen wird zusätzlich die Gesamtverzögerung (für die Bewertung).
